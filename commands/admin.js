@@ -467,6 +467,7 @@ async function showSettings(ctx) {
   await ctx.editMessageText(text, {
     parse_mode: 'MarkdownV2',
     reply_markup: Markup.inlineKeyboard([
+      ...(ctx.chat?.type === 'private' ? [[Markup.button.callback('🔐 API, Token & Cloud', 'ec:admin')]] : []),
       [Markup.button.callback(settings.maintenanceMode ? '✅ Matikan Maintenance' : '⚠️ Aktifkan Maintenance', 'adm_toggle_maintenance')],
       [Markup.button.callback('💰 Wallet & WD', 'adm_wallet'), Markup.button.callback('🖧 Node Sales', 'adm_nodesales')],
       [Markup.button.callback('🛍️ Katalog Produk', 'adm_catalog'), Markup.button.callback('💲 Harga Paket', 'adm_pkgprices')],

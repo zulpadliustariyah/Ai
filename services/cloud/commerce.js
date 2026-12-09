@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { purchaseReceipt } = require('./experience');
 const { watchInstance } = require('./care');
-const { buyerKey, supportsOffer } = require('./rdp');
+const { buyerKey, supportsDesktop, supportsOffer } = require('./rdp');
 
 const DAY = 86_400_000;
 const TIERS = Object.freeze({
@@ -27,7 +27,8 @@ function quote(rule, tier, days) {
 }
 
 function createCommerce({ store, accounts, gateway, vault, now = Date.now, limits = { min: 1, max: 1_000_000 },
-  salesEnabled = false, rdpSalesEnabled = false, rdp }) {
+  salesEnabled = false, rdpSalesEnabled = false, rdp, isStaff = async () => false,
+  canSell = product => salesEnabled && (product !== 'rdp' || rdpSalesEnabled) }) {
   const parse = row => row && { ...row, config: JSON.parse(row.config) };
   const order = id => parse(store.get('SELECT * FROM orders WHERE id=?', id));
   const myOrder = (customer, id) => {
@@ -48,6 +49,66 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     (!rule.sshKey || stock.keys.some(k => k.id === rule.sshKey));
   const finalAmount = (rule, tier, days, product) =>
     quote(rule, tier, days) + (product === 'rdp' ? rule.rdpSurcharge * (days / 30) : 0);
+  const hostnameValid = name => /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(name);
+  const isStaffOrder = row => row.config.staffProvision === true;
+  async function requireStaff(actor) {
+    if (!await isStaff(actor)) throw new Error('Akses khusus Admin atau Owner.');
+  }
+  const imageFits = (image, size) => !(Number.isSafeInteger(image.bytes) && image.bytes > size.disk_gb * 1e9);
+
+  async function staffCatalog(actor, product, accountId) {
+    await requireStaff(actor);
+    if (!['vps','rdp'].includes(product)) throw new Error('Pesanan: jenis desktop tidak valid.');
+    const rows = accounts.all(0).filter(a => a.provider === 'civo' && a.enabled && a.health !== 'invalid');
+    if (!accountId) return rows.map(a => ({ id: a.id, name: a.name }));
+    if (!rows.some(a => a.id === accountId)) return [];
+    const stocks = await accounts.inventory(accountId);
+    return stocks.filter(s => ['AVAILABLE','LIMITED'].includes(s.state) &&
+      s.networks.some(n => s.firewalls.some(f => f.network === n.id))).map(s => ({
+      ...s, images: s.images.filter(i => s.sizes.some(size => imageFits(i, size) && (product === 'vps' || supportsDesktop(i, size)))),
+    })).filter(s => s.images.length);
+  }
+
+  async function createStaffOrder(actor, id, choice, hostname, rdpPublicKey) {
+    await requireStaff(actor);
+    if (!hostnameValid(hostname)) throw new Error('Hostname: 1–32 karakter, huruf kecil, angka atau tanda hubung.');
+    if (order(id)) {
+      const row = myOrder(actor, id);
+      if (!isStaffOrder(row)) throw new Error('Pesanan bukan provisioning admin.');
+      return row;
+    }
+    if (!['vps', 'rdp'].includes(choice.product) || (choice.product === 'rdp' && !rdp)) throw new Error('Pesanan: produk admin tidak tersedia.');
+    const [stock] = await accounts.inventory(choice.accountId, choice.region, true);
+    const size = stock?.sizes?.find(s => s.name === choice.size);
+    const image = stock?.images?.find(i => i.id === choice.image);
+    if (!size || !image || !imageFits(image, size)) throw new Error('Stok atau konfigurasi berubah. Buka kembali menu admin.');
+    const config = {
+      staffProvision: true, ...(choice.product === 'rdp' && { product: 'rdp', rdpBuyerKey: buyerKey(rdpPublicKey) }),
+      provider: 'civo', accountId: choice.accountId, region: choice.region, image: image.id, os: image.name,
+      size: size.name, cpu: size.cpu_cores, ram: size.ram_mb, storage: size.disk_gb, network: choice.network,
+      firewall: choice.firewall, sshKey: null, shortName: hostname, hostname: `${hostname}-${id.slice(0,8)}`,
+      tag: `apx-${id}`,
+    };
+    if (!staffSelectionAvailable(stock, config, size, image)) throw new Error('Stok atau firewall berubah. Pilih ulang dari menu admin.');
+    await requireStaff(actor);
+    return store.tx(() => {
+      if (!order(id)) {
+        store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)',
+          id, actor, config.accountId, JSON.stringify(config), 0, 'staff_approved', now(), null, now());
+        accounts.audit(actor, 'staff.provision_approved', id);
+      }
+      const row = myOrder(actor, id);
+      if (!isStaffOrder(row)) throw new Error('Pesanan bukan provisioning admin.');
+      return row;
+    });
+  }
+
+  function staffSelectionAvailable(stock, config, size, image) {
+    return ['AVAILABLE','LIMITED'].includes(stock.state) && size && image && !config.sshKey &&
+      stock.networks.some(n => n.id === config.network) &&
+      stock.firewalls.some(f => f.id === config.firewall && f.network === config.network) &&
+      (config.product !== 'rdp' || supportsDesktop(image, size));
+  }
 
   function setRule(actor, id, region, size, rule) {
     if (accounts.get(0, id)?.provider !== 'civo' || !/^[\w.-]{1,64}$/.test(region) || !/^[\w.-]{1,64}$/.test(size) ||
@@ -67,8 +128,8 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     });
   }
 
-  async function catalog(tier, days, includeAll = false, product = 'vps') {
-    if (!salesEnabled || (product === 'rdp' && !rdpSalesEnabled)) return { items: [], status: [], disabled: true };
+  async function catalog(tier, days, includeAll = false, product = 'vps', existingOrder = false) {
+    if (!existingOrder && !canSell(product)) return { items: [], status: [], disabled: true };
     if (!['vps','rdp'].includes(product)) return { items: [], status: [] };
     const items = [], status = [];
     for (const account of accounts.all(0)) {
@@ -110,6 +171,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     const size = stock.sizes.find(s => s.name === config.size && s.cpu_cores === config.cpu &&
       s.ram_mb === config.ram && s.disk_gb === config.storage);
     const image = stock.images.find(i => i.id === config.image && !(Number.isSafeInteger(i.bytes) && i.bytes > config.storage * 1e9));
+    if (config.staffProvision === true) return !price && staffSelectionAvailable(stock, config, size, image);
     const expectedKey = config.product === 'rdp' ? null : rule?.sshKey || null;
     return ruleReady(stock, rule) && rule.network === config.network && rule.firewall === config.firewall &&
       expectedKey === config.sshKey && size && image &&
@@ -118,10 +180,10 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
   }
 
   async function invoice(customer, id, selection, hostname, rdpPublicKey) {
-    if (!salesEnabled) throw new Error('Penjualan VPS belum aktif.');
-    if (selection.product === 'rdp' && (!rdpSalesEnabled || !rdp)) throw new Error('Penjualan RDP belum aktif.');
-    if (selection.product && selection.product !== 'rdp') throw new Error('Pesanan: produk tidak valid.');
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(hostname)) throw new Error('Hostname: 1–32 karakter, huruf kecil, angka atau tanda hubung.');
+    if (!canSell('vps')) throw new Error('Penjualan VPS belum aktif.');
+    if (selection.product === 'rdp' && (!canSell('rdp') || !rdp)) throw new Error('Penjualan RDP belum aktif.');
+    if ((selection.product && selection.product !== 'rdp') || Object.hasOwn(selection, 'staffProvision')) throw new Error('Pesanan: produk tidak valid.');
+    if (!hostnameValid(hostname)) throw new Error('Hostname: 1–32 karakter, huruf kecil, angka atau tanda hubung.');
     if (order(id)) return { order: myOrder(customer, id), payment: payment(id) };
     if (!await validate(selection, true)) throw new Error('Stok atau harga berubah. Buka katalog lagi.');
     const config = { ...selection, shortName: hostname, hostname: `${hostname}-${id.slice(0, 8)}`, tag: `apx-${id}`,
@@ -129,6 +191,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     const reference = `APX-VPS-${id}`;
     const inserted = store.tx(() => {
       if (order(id)) return false;
+      if (!canSell(selection.product || 'vps')) throw new Error('Penjualan produk ini baru saja dinonaktifkan.');
       store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)',
         id, customer, config.accountId, JSON.stringify(config), config.amount, 'invoice_creating', now(), null, now());
       store.run('INSERT INTO payments(order_id,reference) VALUES (?,?)', id, reference);
@@ -211,16 +274,17 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
 
   async function alternatives(customer, id) {
     const row = myOrder(customer, id);
-    if (row.state !== 'stock_review') return [];
+    if (isStaffOrder(row) || row.state !== 'stock_review' || row.paid_at == null) return [];
     const current = row.config;
-    const { items } = await catalog(current.tier, current.days, true, current.product || 'vps');
+    const { items } = await catalog(current.tier, current.days, true, current.product || 'vps', true);
     return items.filter(item => item.amount === row.amount && (item.accountId !== row.account_id ||
       item.region !== current.region || item.size !== current.size || item.image !== current.image));
   }
 
   async function chooseAlternative(customer, id, selection) {
     const initial = myOrder(customer, id);
-    if (initial.state !== 'stock_review' || selection.amount !== initial.amount ||
+    if (isStaffOrder(initial) || Object.hasOwn(selection, 'staffProvision') ||
+        initial.state !== 'stock_review' || selection.amount !== initial.amount ||
         selection.tier !== initial.config.tier || selection.days !== initial.config.days ||
         selection.product !== initial.config.product || !await validate(selection, true)) {
       throw new Error('Stok atau harga alternatif berubah. Buka kembali pilihan.');
@@ -263,21 +327,30 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
         row.config.region, JSON.stringify(result.instance), row.config.product !== 'rdp' && result.password ? vault.seal(result.password, scope) : null);
       if (row.config.product === 'rdp') rdp.attach(row.id, row.config.tag, result.instance.id);
       else watchInstance(store, row.id, result.instance.id, now());
-      const tier = TIERS[row.config.tier];
-      store.run('INSERT INTO warranties VALUES (?,?,?)', row.id, now() + tier.days * DAY, tier.replacements);
+      if (!isStaffOrder(row)) {
+        const tier = TIERS[row.config.tier];
+        store.run('INSERT INTO warranties VALUES (?,?,?)', row.id, now() + tier.days * DAY, tier.replacements);
+      }
       accounts.audit(row.customer, 'instance.created', row.id);
     });
   }
 
   async function provision(customer, id) {
     const row = myOrder(customer, id);
-    if (!salesEnabled || !['paid', 'stock_review'].includes(row.state)) return row;
+    const internal = isStaffOrder(row);
+    if (internal) await requireStaff(customer);
+    if ((!internal && row.paid_at == null) ||
+        !(internal ? ['staff_approved','stock_review'] : ['paid','stock_review']).includes(row.state)) return row;
     if (!capacityLock(id, row.account_id, row.state)) return order(id);
     let api, launch = row.config;
     try {
       if (await validate(row.config, false)) api = accounts.access(0, row.account_id, { management: true }).api;
+      if (api && internal) await requireStaff(customer);
       if (api && row.config.product === 'rdp') launch = rdp.stage(id, row.config);
-    } catch { api = null; /* no create occurred */ }
+    } catch {
+      api = null; // No provider create was attempted.
+      accounts.audit(customer, 'instance.prepare', id, 'LOCAL_ERROR');
+    }
     if (!api) {
       change(id, 'provisioning', 'stock_review');
       return order(id);
@@ -297,6 +370,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     if (!row || !['uncertain', 'provisioning'].includes(row.state) || now() - row.updated_at < 120_000) {
       throw new Error('Pesanan belum bisa direkonsiliasi. Tunggu minimal dua menit.');
     }
+    if (isStaffOrder(row)) await requireStaff(actor);
     const api = accounts.access(0, row.account_id, { management: true }).api;
     const matches = (await api.instances(row.config.region)).filter(i => i.hostname === row.config.hostname && i.tags.includes(row.config.tag));
     if (matches.length !== 1) return false;
@@ -399,6 +473,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
 
   async function instanceAction(customer, id, action, value) {
     const row = myOrder(customer, id);
+    if (isStaffOrder(row)) await requireStaff(customer);
     const record = instance(id);
     if (row.state !== 'active' || !record) throw new Error('VPS belum tersedia.');
     if (['tags', 'snapshot'].includes(action) && !/^[\w., -]{1,100}$/.test(value || '')) throw new Error('Nama atau tag tidak valid.');
@@ -430,7 +505,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     return row?.delivery && vault.open(row.delivery, `cloud-delivery:${id}`);
   }
 
-  return { catalog, setRule, invoice, qrPhoto, payment, order, myOrder, sync, recordRefund, alternatives, chooseAlternative,
+  return { catalog, staffCatalog, createStaffOrder, setRule, invoice, qrPhoto, payment, order, myOrder, sync, recordRefund, alternatives, chooseAlternative,
     provision, reconcile, warranty, claim, review, replace,
     reconcileReplacement, instanceAction, delivery,
     clearDelivery: (customer, id) => {

@@ -13,7 +13,7 @@ const QRCode = require('qrcode');
 const logger = require('./logger');
 const settings = require('../settings');
 
-function client(strict = false) {
+function client(strict = false, apiKey = settings.payment.apiKey) {
   return axios.create({
     baseURL: settings.payment.baseUrl,
     timeout: 30000,
@@ -21,7 +21,7 @@ function client(strict = false) {
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      'X-API-Key': settings.payment.apiKey,
+      'X-API-Key': apiKey,
     },
   });
 }
@@ -68,23 +68,23 @@ function handleError(err, context) {
   throw e;
 }
 
-function ensureConfigured() {
+function ensureConfigured(apiKey = settings.payment.apiKey) {
   if (!settings.payment.enabled) {
     throw new Error('Pembayaran QRIS otomatis sedang dinonaktifkan. Hubungi admin.');
   }
-  if (!settings.payment.apiKey) {
+  if (!apiKey) {
     throw new Error('Pembayaran QRIS otomatis belum dikonfigurasi. Hubungi admin.');
   }
 }
 
 // ── Buat QRIS ──────────────────────────────────────────────────────────────
 // Return: { orderId, amount, payableAmount, fee, expiresAt, qrisUrl, qrisPayload }
-async function createQris({ amount, orderId, strict = false }) {
-  ensureConfigured();
+async function createQris({ amount, orderId, strict = false, apiKey }) {
+  ensureConfigured(apiKey);
   const body = { amount: Math.round(amount), order_id: orderId };
   let res;
   try {
-    res = await client(strict).post('/create-qris', body);
+    res = await client(strict, apiKey).post('/create-qris', body);
   } catch (err) {
     if (strict) throw new Error('QRIS_CREATE_UNVERIFIED');
     handleError(err, 'createQris');
@@ -117,12 +117,12 @@ async function createQris({ amount, orderId, strict = false }) {
 // ── Cek status by order_id ─────────────────────────────────────────────────
 // Return ternormalisasi: { paid, status, transaction, raw }
 // status = 'paid' bila lunas, selain itu status asli dari gateway (lowercase).
-async function checkStatus({ orderId, strict = false } = {}) {
-  ensureConfigured();
+async function checkStatus({ orderId, strict = false, apiKey } = {}) {
+  ensureConfigured(apiKey);
   if (!orderId) throw new Error('order_id wajib diisi.');
   let res;
   try {
-    res = await client(strict).post('/check-payment', { order_id: orderId });
+    res = await client(strict, apiKey).post('/check-payment', { order_id: orderId });
   } catch (err) {
     // Invoice tidak ada di gateway (mis. data gateway di Vercel ter-reset):
     // jangan lempar error, biar bot menutupnya sendiri setelah expiresAt lewat.
@@ -171,6 +171,17 @@ async function tokenStatus() {
   }
 }
 
+async function probeCloudKey(apiKey) {
+  if (!settings.payment.enabled || !settings.payment.baseUrl.startsWith('https://')) return false;
+  try {
+    const { data } = await client(true, apiKey).get('/token-status', { timeout: 8000 });
+    const status = data?.status ?? data?.data?.status;
+    return data?.success !== false && status === 'VALID';
+  } catch {
+    return false; // Never relay gateway headers or response bodies during setup.
+  }
+}
+
 // Gateway belum punya endpoint cancel — pembatalan cukup di sisi bot,
 // QRIS yang tidak dibayar akan kedaluwarsa sendiri.
 async function cancelTransaction() {
@@ -203,6 +214,6 @@ function isFailedStatus(status) {
 }
 
 module.exports = {
-  createQris, checkStatus, cancelTransaction, getQrPhoto, health, tokenStatus,
+  createQris, checkStatus, cancelTransaction, getQrPhoto, health, tokenStatus, probeCloudKey,
   isPaidStatus, isFailedStatus,
 };

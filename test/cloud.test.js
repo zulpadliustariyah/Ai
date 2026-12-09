@@ -11,8 +11,10 @@ const { openStorage, vault } = require('../services/cloud/storage');
 const { adapterFor } = require('../services/cloud/providers');
 const { createAccounts } = require('../services/cloud/accounts');
 const { createCommerce, quote } = require('../services/cloud/commerce');
+const { createConfiguration } = require('../services/cloud/configuration');
 const { createDNS, recordInput, propagation } = require('../services/cloud/dns');
 const { createUI } = require('../commands/cloud');
+const { resolveCredentialKey } = require('../services/cloud/setup');
 const { createExperience, matchOffers, csvCell } = require('../services/cloud/experience');
 const { createCare } = require('../services/cloud/care');
 const { buyerKey, makeBootstrap, createRdp, publicIPv4, probeRdp } = require('../services/cloud/rdp');
@@ -69,13 +71,13 @@ async function fixture(t) {
         data = { success: true, result: state.records.at(-1) };
       }
     } else if (p === '/create-qris') {
-      assert.equal(req.headers['x-api-key'], 'fixture-gateway-key');
+      assert.equal(req.headers['x-api-key'], state.expectApiKey || 'fixture-gateway-key');
       state.invoices = (state.invoices || 0) + 1;
       state.invoice = { order_id: input.order_id, amount: input.amount, payable_amount: input.amount + 13,
         expires_at: new Date(Date.now() + 3600_000).toISOString(), qris_payload: 'fixture-qr-payload' };
       data = { success: true, data: state.invoice };
     } else if (p === '/check-payment') {
-      assert.equal(req.headers['x-api-key'], 'fixture-gateway-key');
+      assert.equal(req.headers['x-api-key'], state.expectApiKey || 'fixture-gateway-key');
       data = { success: true, paid: state.status === 'paid', status: state.status,
         transaction: { order_id: input.order_id, payable_amount: state.invoice.payable_amount + (state.verified ? 0 : 1) } };
     }
@@ -116,6 +118,139 @@ test('AES-GCM envelope, wrong record or key rejected, old key can decrypt after 
   assert.throws(() => vault(first).open(sealed, 'account-B'));
   assert.throws(() => vault(second).open(sealed, 'account-A'));
   assert.equal(vault(second, first).open(sealed, 'account-A'), 'fixture-secret');
+});
+
+test('first admin visit creates one persistent private key and never replaces a lost key on an existing database', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-key-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'cloud.sqlite');
+  let staff = false;
+  const ui = createUI({ db: { isAdmin: async () => staff },
+    getSystem: opts => resolveCredentialKey(file, opts) ? {} : null });
+  const visit = async (action, type = 'private') => {
+    const messages = [];
+    await ui.callback({ from: { id: 5 }, chat: { type }, callbackQuery: { data: 'ec:' + action },
+      answerCbQuery: async () => {}, reply: async body => messages.push(body) });
+    return messages.join('\n');
+  };
+  assert.match(await visit('admin'), /Akses khusus admin/);
+  assert.equal(fs.existsSync(file + '.key'), false);
+  staff = true;
+  await visit('admin', 'group');
+  await visit('home');
+  assert.equal(fs.existsSync(file + '.key'), false);
+  assert.match(await visit('admin'), /API, TOKEN & CLOUD/);
+  const original = resolveCredentialKey(file);
+  assert.match(original, /^[0-9a-f]{64}$/);
+  assert.equal(fs.statSync(file + '.key').mode & 0o777, 0o600);
+  assert.equal(resolveCredentialKey(file, { initialize: true }), original);
+  assert.throws(() => resolveCredentialKey(file, { initialize: true, configured: 'bad-key' }), /CLOUD_CREDENTIAL_KEY/);
+
+  fs.writeFileSync(file, 'existing database fixture');
+  fs.unlinkSync(file + '.key');
+  assert.match(await visit('admin'), /Pulihkan CLOUD_CREDENTIAL_KEY asli/);
+  assert.equal(fs.existsSync(file + '.key'), false);
+  assert.equal(resolveCredentialKey(file, { configured: original }), original);
+});
+
+sqliteTest('Cloud Settings saves a masked QRIS key for the Owner and pauses sales without stranding a paid order', async t => {
+  const { key, now, state, store, accounts, add, gateway, filename } = await fixture(t);
+  const encryption = vault(key);
+  const apiKey = 'fixture-managed-qr-key';
+  let probes = 0;
+  const options = {
+    store, vault: encryption, audit: accounts.audit, isAdmin: async actor => [5,6].includes(actor), isOwner: async actor => actor === 5,
+    probeKey: async token => { probes++; return token === apiKey; }, gatewayAvailable: () => true,
+    defaults: {},
+  };
+  const cfg = createConfiguration(options);
+  const cloudGateway = {
+    createQris: opts => gateway.createQris({ ...opts, apiKey: cfg.apiKey() }),
+    checkStatus: opts => gateway.checkStatus({ ...opts, apiKey: cfg.apiKey() }),
+    getQrPhoto: gateway.getQrPhoto,
+  };
+  const commerce = createCommerce({ store, accounts, gateway: cloudGateway, vault: encryption, now, canSell: cfg.canSell });
+  await assert.rejects(cfg.prepareGatewayKey(6,apiKey), /Akses khusus Owner/);
+  assert.equal(probes, 0);
+  await assert.rejects(cfg.prepareGatewayKey(5,'fixture-wrong-key'), /belum tervalidasi/);
+  await assert.rejects(cfg.setSale(6,'vps',true), /siapkan koneksi QRIS/);
+  const staged = await cfg.prepareGatewayKey(5,apiKey);
+  assert(!JSON.stringify(staged).includes(apiKey));
+  await assert.rejects(cfg.saveGatewayKey(6,staged), /Akses khusus Owner/);
+  await cfg.saveGatewayKey(5,staged);
+  assert.equal(cfg.gatewayStatus().source,'telegram');
+  assert(!fs.readFileSync(filename).includes(apiKey));
+  await assert.rejects(cfg.setSale(7,'vps',true), /Akses khusus/);
+  await assert.rejects(cfg.setSale(6,'rdp',true), /aktifkan VPS terlebih dahulu/);
+  await cfg.setSale(6,'vps',true);
+  await cfg.setSale(6,'rdp',true);
+  await cfg.setLinodeLimit(6,'25.50');
+  assert.equal(createConfiguration(options).linodeLimit(), '25.50');
+  assert.equal(createConfiguration(options).canSell('rdp'), true);
+  state.expectApiKey = apiKey;
+  const civo = await add(0,'civo');
+  commerce.setRule(6,civo,'TEST1','g3.small',rule);
+  const [offer] = (await commerce.catalog('SUBSLOW',30)).items;
+  const id = randomUUID();
+  const pendingReplacement = await cfg.prepareGatewayKey(5,apiKey);
+  assert.equal((await commerce.invoice(7,id,offer,'cloud-settings')).order.state, 'pending');
+  await assert.rejects(cfg.saveGatewayKey(5,pendingReplacement), /QRIS belum selesai/);
+  await cfg.setSale(6,'vps',false);
+  assert.equal(cfg.wanted('rdp'), false);
+  assert.deepEqual((await commerce.catalog('SUBSLOW',30)).items, []);
+  await assert.rejects(commerce.invoice(7,randomUUID(),offer,'no-new-sale'), /belum aktif/);
+  state.status = 'paid';
+  assert.equal((await commerce.sync(id,7)).order.state, 'paid');
+  assert.equal((await commerce.provision(7,id)).state, 'active');
+  assert.equal(state.invoices,1);
+});
+
+sqliteTest('private admin provisions VPS and Linux RDP without a payment while retaining stock, role, and duplicate guards', async t => {
+  const { key, now, state, store, accounts, add, gateway } = await fixture(t);
+  const account = await add(0, 'civo');
+  const encryption = vault(key);
+  const rdp = createRdp({ store, vault: encryption, now });
+  let admin = 5;
+  const commerce = createCommerce({ store, accounts, gateway, vault: encryption, now, rdp, isStaff: async id => id === admin });
+  const experience = createExperience({ store, commerce, now });
+  const choice = { product: 'vps', region: 'TEST1', accountId: account, image: 'ubuntu', size: 'g3.small',
+    network: 'net-a', firewall: 'fw-a' };
+  const id = randomUUID();
+  await assert.rejects(commerce.staffCatalog(8,'vps'), /Akses khusus/);
+  await assert.rejects(commerce.createStaffOrder(8,id,choice,'demo'), /Akses khusus/);
+  assert.deepEqual(await commerce.staffCatalog(5,'vps'), [{ id: account, name: 'Test' }]);
+  assert.equal((await commerce.staffCatalog(5,'vps',account))[0].region, 'TEST1');
+  await assert.rejects(commerce.createStaffOrder(5,id,{ ...choice, firewall: 'wrong' },'demo'), /Stok atau firewall/);
+  const approved = await commerce.createStaffOrder(5,id,choice,'demo');
+  assert.equal(approved.state, 'staff_approved');
+  assert.equal(approved.amount, 0);
+  assert.equal(approved.paid_at, null);
+  assert.equal(commerce.payment(id), undefined);
+  admin = 10;
+  await assert.rejects(commerce.provision(5,id), /Akses khusus/);
+  admin = 5;
+  state.quotaBroken = true;
+  assert.equal((await commerce.provision(5,id)).state, 'stock_review');
+  assert.equal(state.creates.length, 0);
+  state.quotaBroken = false;
+  await Promise.all([commerce.provision(5,id), commerce.provision(5,id)]);
+  assert.equal(state.creates.length, 1);
+  assert.equal(commerce.myOrder(5,id).state, 'active');
+  assert.equal(commerce.warranty(id), null);
+  assert.throws(() => commerce.recordRefund(5,id,'ref-123'), /Pesanan/);
+  assert.equal(state.invoices, undefined);
+  assert.deepEqual(experience.orders(5,'paid'), []);
+  assert.deepEqual(experience.expiring(5), []);
+  await assert.rejects(commerce.instanceAction(8,id,'details'), /Pesanan/);
+
+  state.images = [{ id:'noble', state:'available', name:'Ubuntu 24.04', distribution:'ubuntu', architecture:'amd64' }];
+  const desktop = randomUUID();
+  const publicKey = utils.generateKeyPairSync('ed25519').public;
+  await commerce.createStaffOrder(5,desktop,{ ...choice, product: 'rdp', image:'noble' },'rdp',publicKey);
+  const rdpOrder = await commerce.provision(5,desktop);
+  assert.equal(rdpOrder.state, 'active', JSON.stringify(store.all('SELECT action,outcome FROM audit_logs ORDER BY id DESC LIMIT 6')));
+  assert.match(state.creates[1].script, /apx-rdp-health/);
+  assert.equal(commerce.payment(desktop), undefined);
 });
 
 sqliteTest('live local HTTP: inventory fail closed; encrypted credential and account boundaries; DNS writes audited', async t => {
@@ -385,7 +520,7 @@ sqliteTest('new tables migrate a prior V2 database without changing existing ord
   store.run('INSERT INTO payments(order_id,reference,payable) VALUES (?,?,?)', 'o', 'old-payment', 5013);
   store.close();
   const old = new DatabaseSync(file);
-  old.exec('DROP TABLE rdp_setups; DROP TABLE support_messages; DROP TABLE support_tickets; DROP TABLE cloud_announcements; DROP TABLE service_aliases; DROP TABLE cloud_preferences; DROP TABLE instance_watch; DROP TABLE care_outbox; DROP TABLE order_notices; DROP TABLE catalog_favorites; PRAGMA user_version=3;');
+  old.exec('DROP TABLE cloud_settings; DROP TABLE rdp_setups; DROP TABLE support_messages; DROP TABLE support_tickets; DROP TABLE cloud_announcements; DROP TABLE service_aliases; DROP TABLE cloud_preferences; DROP TABLE instance_watch; DROP TABLE care_outbox; DROP TABLE order_notices; DROP TABLE catalog_favorites; PRAGMA user_version=3;');
   old.close();
   const migrated = openStorage(file);
   assert.equal(migrated.get('SELECT state FROM orders WHERE id=?', 'o').state, 'paid');

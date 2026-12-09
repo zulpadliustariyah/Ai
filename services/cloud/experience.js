@@ -8,7 +8,7 @@ const DAY = 86_400_000;
 const groups = {
   all: '',
   awaiting: "AND state IN ('pending','invoice_creating')",
-  paid: "AND state IN ('paid','active','provisioning')",
+  paid: "AND paid_at IS NOT NULL AND state IN ('paid','active','provisioning')",
   attention: "AND state IN ('invoice_unknown','stock_review','payment_review','uncertain','delete_review')",
   finished: "AND state IN ('deleted','expired','refunded')",
 };
@@ -126,7 +126,7 @@ function createExperience({ store, commerce, now = Date.now }) {
   }
   function expiring(customer) {
     return store.all(`SELECT id, paid_at + CAST(json_extract(config,'$.days') AS INTEGER)*? AS end_at
-      FROM orders WHERE customer=? AND state='active' ORDER BY end_at LIMIT 100`, DAY, customer)
+      FROM orders WHERE customer=? AND state='active' AND paid_at IS NOT NULL ORDER BY end_at LIMIT 100`, DAY, customer)
       .map(r => ({ ...commerce.order(r.id), endAt: r.end_at }));
   }
   function favorites(customer) {

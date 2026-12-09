@@ -8,13 +8,17 @@
 
 ## Konfigurasi
 
-Di `settings.js` pada server bot, cari bagian **Linode VPS**. Isi `linodeToken` dengan Personal Access Token Linode. Jika sudah memakai `LINODE_TOKEN` dari environment, pengaturan bawaan tetap membacanya.
+<!-- coderabbit-ai-generated:v1 -->
 
-Token perlu scope **Linodes: Read/Write** dan **Account: Read Only**. Penggunanya juga perlu izin membuat Linode dan membaca akun, pengaturan, serta ketersediaan layanan. Simpan token yang sebenarnya hanya di server bot; jangan commit ke GitHub.
+<!-- coderabbit-ai-generated-section:v1:96f61b7fab57c87e274b4857347b301874ea2ffc4bde54ed4cca84c4de001e0d -->
 
-Opsional: isi `linodeMaxMonthlyUsd` atau `LINODE_MAX_MONTHLY_USD` untuk membatasi estimasi harga bulanan per VPS, termasuk backup. Kosong berarti tanpa batas tambahan dari bot.
+Di chat pribadi, buka **Panel Admin → Settings → API, Token & Cloud → Tambah Akun API**, pilih **Linode / Akamai**, lalu masukkan Personal Access Token. Gunakan izin **Linodes: Read/Write** dan **Account: Read Only**. Setelah token lolos uji koneksi, konfirmasi penyimpanan. Token disimpan terenkripsi.
 
-Restart bot. Di chat pribadi, admin atau owner bisa ketuk **🔥 Buat VPS Linode** dari menu utama atau Panel Admin, atau kirim `/createvps`.
+Untuk membatasi biaya satu VPS termasuk backup, gunakan **Batas Biaya Linode** di menu cloud. Perubahan akun, token, atau batas biaya membatalkan konfirmasi yang sudah terbuka.
+
+Pilih akun saat membuka **🔥 Buat VPS Linode** atau kirim `/createvps`. Akun lama dari konfigurasi server tetap tersedia jika sudah pernah diatur.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Cara pakai
 

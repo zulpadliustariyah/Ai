@@ -2,16 +2,17 @@
 
 require('dotenv').config();
 
+const telegramIds = value => [...new Set(value.split(',').map(id => id.trim())
+  .filter(id => /^\d+$/.test(id)).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+
 const settings = {
   // ── Bot Configuration ──────────────────────────────────────────────────────
   botToken: process.env.BOT_TOKEN || '',
   botName: process.env.BOT_NAME || 'APXID',
   botVersion: process.env.BOT_VERSION || '1.0.0',
   ownerUsername: process.env.OWNER_USERNAME || 'apexidd',
-  ownerIds: (process.env.OWNER_IDS || '7362655043')
-    .split(',')
-    .map(id => parseInt(id.trim()))
-    .filter(id => !isNaN(id)),
+  ownerIds: telegramIds(process.env.OWNER_IDS || '7362655043'),
+  adminIds: telegramIds(process.env.ADMIN_IDS || ''),
 
   // ── Linode VPS ─────────────────────────────────────────────────────────────
   // Isi string kosong dengan token hanya di server bot. Jangan commit token ke Git.

@@ -8,7 +8,7 @@ const settings = require('../settings');
 
 function setup({
   max = 8, forcedBackups = false, unknown = false, quoteChanges = false, rejection,
-  useSettings = false, failPasswordDelivery = false, revokeDuringCreate = false,
+  useSettings = false, failPasswordDelivery = false, revokeDuringCreate = false, managed = false,
 } = {}) {
   const calls = [];
   const messages = [];
@@ -25,6 +25,12 @@ function setup({
   const available = { available: true, region: 'id-cgk' };
   const image = { id: 'linode/debian13', label: 'Debian 13', is_public: true, status: 'available', size: 2500 };
   const cfg = { token: 'fixture_token', max };
+  const account = { id: 'managed-id', name: 'Linode Jakarta', enabled: true, health: 'healthy', provider: 'linode' };
+  let revision = 'encrypted-revision-1';
+  const cloud = { configuration: { linodeLimit: () => max }, accounts: {
+    all: () => [account, { ...account, id: 'disabled', name: 'Akun nonaktif', enabled: false }],
+    credential: (_, id) => { assert.equal(id, account.id); return { token: cfg.token, sealed: revision }; },
+  } };
   const db = { isAdmin: async uid => allowed.has(uid), logAudit: async entry => audit.push(entry) };
   const apiFor = token => createClient(token, async (url, request) => {
     const path = url.pathname;
@@ -64,7 +70,8 @@ function setup({
     assert.equal(request.headers.Authorization, needsAuth ? 'Bearer fixture_token' : undefined);
     return new Response(JSON.stringify(result));
   });
-  const wizard = createWizard({ database: db, getConfig: useSettings ? undefined : () => cfg, apiFor });
+  const wizard = createWizard({ database: db, getConfig: useSettings ? undefined : () => managed ? null : cfg,
+    getCloud: () => managed ? cloud : null, apiFor });
   async function action(data, id = 1, type = 'private') {
     const send = method => async (text, extra) => {
       if (method === 'reply' && failPasswordDelivery && /^🔐 Akses VPS/.test(text)) throw new Error(text);
@@ -83,6 +90,11 @@ function setup({
 
   async function review() {
     await action();
+    if (managed) {
+      assert.equal(find(/nonaktif/), undefined);
+      assert.equal(calls.length, 0);
+      await action(find(/Linode Jakarta/));
+    }
     assert.equal(find(/Unavailable/), undefined);
     await action(find(/Jakarta/));
     assert.equal(find(/expensive|sold out/i), undefined);
@@ -91,8 +103,24 @@ function setup({
     assert.equal(find(/Deprecated|mismatch/), undefined);
     await action(find(/Debian 13/));
   }
-  return { calls, messages, action, last, find, review, post, allowed, audit };
+  return { calls, messages, action, last, find, review, post, allowed, audit, rotate: () => { revision += 'changed'; } };
 }
+
+test('Linode runs with a Telegram-managed account and rejects confirmation after its token is rotated', async () => {
+  const revoked = setup({ managed: true });
+  await revoked.review();
+  assert.match(revoked.last().text, /Akun: Linode Jakarta/);
+  revoked.rotate();
+  await revoked.action(revoked.find(/Buat VPS berbayar/));
+  assert.match(revoked.last().text, /token, atau batas biaya berubah/);
+  assert.equal(revoked.post().length, 0);
+  const active = setup({ managed: true });
+  await active.review();
+  await active.action(active.find(/Buat VPS berbayar/));
+  assert.equal(active.post().length, 1);
+  assert.match(active.audit[0].detail, /akun managed-id/);
+  assert.doesNotMatch(JSON.stringify(active.messages), /fixture_token|encrypted-revision/);
+});
 
 test('admin selects available region, plan and OS; concurrent confirmation creates one VPS', async () => {
   const f = setup();

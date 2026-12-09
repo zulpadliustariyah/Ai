@@ -21,8 +21,8 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
         const current = get(owner, id);
         if (!current || current.provider !== provider || envelope(id) !== original) throw new Error('Akun berubah. Buka kembali.');
         const prior = JSON.parse(current.info).account;
-        if (provider === 'civo' && owner === 0 && prior && prior !== info.account) {
-          throw new Error('Token Civo harus berasal dari akun yang sama.');
+        if (['civo', 'linode'].includes(provider) && owner === 0 && prior && prior !== info.account) {
+          throw new Error('Akun token baru berbeda. Tambahkan sebagai akun API baru.');
         }
         store.run('UPDATE cloud_accounts SET name=?,health=?,checked_at=?,info=? WHERE id=?',
           name, 'healthy', now(), JSON.stringify(info), id);
@@ -51,13 +51,18 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
     }
   }
 
-  function access(owner, id, { probe = false, management = false } = {}) {
+  function credential(owner, id, { probe = false, management = false } = {}) {
     const row = get(owner, id);
     if (!row || (!probe && (!row.enabled || (!management && row.health !== 'healthy') || row.health === 'invalid'))) {
       throw new Error('Akun tidak tersedia.');
     }
     const sealed = envelope(id);
-    return { row, sealed, api: adapter(row.provider, vault.open(sealed, credentialScope(id))) };
+    return { row, sealed, token: vault.open(sealed, credentialScope(id)) };
+  }
+
+  function access(owner, id, opts) {
+    const { row, sealed, token } = credential(owner, id, opts);
+    return { row, sealed, api: adapter(row.provider, token) };
   }
 
   async function health(owner, id, actor) {
@@ -135,7 +140,7 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
     return promise;
   }
 
-  return { audit, all, get, access, health, change, inventory, validateDraft, save };
+  return { audit, all, get, access, credential, health, change, inventory, validateDraft, save };
 }
 
 module.exports = { createAccounts };

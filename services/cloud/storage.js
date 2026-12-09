@@ -128,6 +128,20 @@ const migrations = [`
     PRIMARY KEY(order_id,tag)
   );
   CREATE INDEX rdp_check_due ON rdp_setups(state,next_at);
+`, `
+  CREATE TABLE cloud_orders_next (
+    id TEXT PRIMARY KEY, customer INTEGER NOT NULL, account_id TEXT NOT NULL REFERENCES cloud_accounts(id),
+    config TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount > 0 OR (amount=0 AND COALESCE(json_type(config,'$.staffProvision'),'')='true')),
+    state TEXT NOT NULL, created_at INTEGER NOT NULL, paid_at INTEGER, updated_at INTEGER NOT NULL
+  );
+  INSERT INTO cloud_orders_next SELECT id,customer,account_id,config,amount,state,created_at,paid_at,updated_at FROM orders;
+  DROP TABLE orders;
+  ALTER TABLE cloud_orders_next RENAME TO orders;
+  CREATE INDEX order_customer ON orders(customer, created_at);
+  CREATE INDEX order_state ON orders(state, updated_at);
+`, `
+  CREATE TABLE cloud_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 `];
 
 function parseKey(value) {
@@ -180,6 +194,9 @@ function openStorage(filename) {
     }
   };
   try {
+    // The orders replacement keeps the referenced table name, data and child
+    // rows. SQLite cannot toggle this pragma inside a transaction.
+    db.exec('PRAGMA foreign_keys=OFF');
     tx(() => {
       const { user_version: version } = db.prepare('PRAGMA user_version').get();
       if (version > migrations.length) throw new Error('Versi database cloud tidak didukung.');
@@ -187,7 +204,11 @@ function openStorage(filename) {
         db.exec(sql);
         db.exec(`PRAGMA user_version=${version + i + 1}`);
       });
+      if (version < migrations.length && db.prepare('PRAGMA foreign_key_check').get()) {
+        throw new Error('Relasi database cloud tidak valid setelah migrasi.');
+      }
     });
+    db.exec('PRAGMA foreign_keys=ON');
   } catch (err) {
     db.close();
     throw err;

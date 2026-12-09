@@ -349,10 +349,12 @@ function windowsVersionKeyboard(page = 0) {
   return Markup.inlineKeyboard(rows);
 }
 
-function windowsConfirmKeyboard() {
+function windowsConfirmKeyboard(staff = false) {
   return Markup.inlineKeyboard([
-    [Markup.button.callback('💰 Bayar pakai Saldo', 'win_pay_balance')],
-    [Markup.button.callback('📱 Bayar via QRIS', 'win_pay_qris')],
+    ...(staff ? [[Markup.button.callback('✅ Instal sebagai admin · Rp0', 'win_staff')]] : [
+      [Markup.button.callback('💰 Bayar pakai Saldo', 'win_pay_balance')],
+      [Markup.button.callback('📱 Bayar via QRIS', 'win_pay_qris')],
+    ]),
     [Markup.button.callback('❌ Batal', 'menu_store')],
   ]);
 }

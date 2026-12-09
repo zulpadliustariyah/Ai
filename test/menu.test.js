@@ -1,6 +1,6 @@
 'use strict';
 
-const { mkdtempSync, rmSync, readFileSync } = require('node:fs');
+const { mkdtempSync, rmSync, readFileSync, existsSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
@@ -44,6 +44,7 @@ test('start, color changes, photo-to-text navigation and return to the new menu'
   const buttons = () => first.reply_markup.inline_keyboard.flat();
   const styleBefore = buttons().find(b => b.callback_data === 'menu_claim').style;
   assert.ok(buttons().some(b => b.callback_data === 'lv:open'));
+  assert.ok(!buttons().some(b => b.callback_data === 'ec:admin'));
   assert.ok(!buttons().some(b => b.callback_data === 'own_dashboard'));
   ctx.callbackQuery = { data: 'menu_theme_1', message: first };
   await handleCallback(ctx);
@@ -65,3 +66,36 @@ test('start, color changes, photo-to-text navigation and return to the new menu'
   await handleStart(ctx);
   assert.ok(!results.at(-1).reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'lv:open'));
 });
+
+test('private admin Settings is the cloud token entry point and initializes a new key without manual configuration',
+  { skip: Number(process.versions.node.split('.')[0]) < 22 }, async () => {
+    const body = [];
+    let buttons = [];
+    const f = join(process.env.DB_DIR, 'enterprise-cloud.sqlite.key');
+    const render = async (text, opts) => {
+      body.push(text);
+      buttons = opts?.reply_markup?.inline_keyboard.flat() || [];
+    };
+    async function click(data, id, type = 'private') {
+      await handleCallback({
+        from: { id }, chat: { type }, callbackQuery: { data, message: { text: 'Settings' } },
+        answerCbQuery: async text => { if (text) body.push(text); }, editMessageText: render, reply: render,
+      });
+    }
+    await click('adm_settings',52,'group');
+    assert(!buttons.some(b => b.callback_data === 'ec:admin'));
+    await click('adm_settings',52);
+    const entry = buttons.find(b => b.callback_data === 'ec:admin');
+    assert.match(entry?.text, /API, Token & Cloud/);
+    assert.equal(existsSync(f),false);
+    await click(entry.callback_data,53);
+    assert.match(body.at(-1), /Akses khusus admin/);
+    assert.equal(existsSync(f),false);
+    await click(entry.callback_data,52);
+    assert.equal(existsSync(f),true);
+    assert.match(body.at(-1), /Kunci penyimpanan disiapkan otomatis/);
+    assert(buttons.some(b => b.callback_data === 'adm_settings'));
+    await click(buttons.find(b => b.callback_data === 'ec:add:s').callback_data,52);
+    assert(buttons.some(b => b.text === 'Civo Cloud'));
+    assert(buttons.some(b => b.text === 'Linode / Akamai'));
+  });

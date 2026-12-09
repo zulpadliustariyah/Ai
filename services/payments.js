@@ -124,6 +124,17 @@ async function createOrderInvoiceQris({ telegramId, type, amount, description, m
   return { ok: true, order, qrPhoto, qrLink: gw.qrisUrl };
 }
 
+async function approveStaffProvision({ telegramId, type, description, meta }) {
+  if (!['node_panel', 'windows_install'].includes(type) || !await db.isAdmin(telegramId)) {
+    return { ok: false, msg: 'Akses khusus Admin atau Owner.' };
+  }
+  const order = await db.createOrder({
+    telegramId, type, description, meta, status: 'staff_approved', method: 'staff', amount: 0, fee: 0, total: 0,
+  });
+  await db.logAudit({ type: 'staff_provision', telegramId, detail: `Order ${order.id} (${type}) disetujui admin` });
+  return { ok: true, order };
+}
+
 async function fulfillOrder(order, telegram) {
   if (order.type !== 'windows_install') return fulfillPaidOrder(order, telegram);
   if (activeWindows.has(order.id)) return activeWindows.get(order.id);
@@ -136,8 +147,10 @@ async function fulfillOrder(order, telegram) {
 }
 
 async function fulfillPaidOrder(order, telegram) {
-  if (order.status === 'paid' && order.deliveredAt) return;
-  if (order.status !== 'paid') {
+  const staff = order.method === 'staff';
+  if (staff && (order.type !== 'windows_install' || order.status !== 'staff_approved' || !await db.isAdmin(order.telegramId))) return;
+  if ((staff || order.status === 'paid') && order.deliveredAt) return;
+  if (!staff && order.status !== 'paid') {
     await db.updateOrder(order.id, { status: 'paid', paidAt: order.paidAt || new Date().toISOString() });
     order = await db.getOrder(order.id);
   }
@@ -210,7 +223,7 @@ async function fulfillPaidOrder(order, telegram) {
   } else if (order.type === 'windows_install') {
     await fulfillWindowsInstall(order, telegram);
   }
-  await db.logActivity({ type: 'order_paid', telegramId: order.telegramId, detail: `Order ${order.id} (${order.type}) lunas` });
+  if (!staff) await db.logActivity({ type: 'order_paid', telegramId: order.telegramId, detail: `Order ${order.id} (${order.type}) lunas` });
 }
 
 // ── Fulfillment: Install Windows-in-Docker (dockur/windows) di VPS user ─────
@@ -223,15 +236,16 @@ async function fulfillWindowsInstall(order, telegram) {
   const windowsInstaller = require('./windowsInstaller');
   const meta = order.meta || {};
   const { sshSecret, winPassword, sshSecretEnvelope, winPasswordEnvelope, ...publicMeta } = meta;
+  const queued = order.method === 'staff' ? 'staff_queued' : 'queued';
   await db.updateOrder(order.id, { deliveredAt: new Date().toISOString(), meta: publicMeta });
   const containerName = `winbox-${order.telegramId}-${order.id.slice(3)}`;
   const winRecord = await db.createWindowsInstall({
-    telegramId: order.telegramId, orderId: order.id, status: 'installing', progressStage: 'queued',
+    telegramId: order.telegramId, orderId: order.id, status: 'installing', progressStage: queued,
     version: meta.winVersion, containerName, sshHostMasked: maskHost(meta.sshHost),
   });
   const update = progressSender(telegram, order.telegramId, 'windows', windowsInstaller.versionLabel(meta.winVersion));
   const reply_markup = { inline_keyboard: [[{ text: 'Lihat status', callback_data: 'win_progress_' + order.id }]] };
-  await update('queued', { reply_markup });
+  await update(queued, { reply_markup });
 
   let result;
   try {
@@ -273,13 +287,14 @@ Gunakan setelah Windows selesai dipasang. Simpan pesan ini secara pribadi.`,
     await db.updateWindowsInstall(winRecord.id, { status: 'failed', progressStage: 'failed', failedStep });
     let refunded = false;
     try {
-      if (Number.isSafeInteger(order.total) && order.total > 0) {
+      if (order.method !== 'staff' && Number.isSafeInteger(order.total) && order.total > 0) {
         refunded = (await db.addBalance(order.telegramId, order.total, { type: 'refund', note: `Refund gagal install Windows: ${order.id}` })) != null;
       }
     } catch { /* report uncertain refund without claiming it succeeded */ }
     if (refunded) await db.updateWindowsInstall(winRecord.id, { refundedAt: new Date().toISOString(), progressStage: 'refunded' });
     await update(refunded ? 'refunded' : 'failed', {
-      detail: refunded ? `${formatRupiah(order.total)} dikembalikan ke saldo bot.` : 'Cek status dana lewat bantuan APXID.',
+      detail: order.method === 'staff' ? 'Tidak ada saldo yang dipotong.' :
+        refunded ? `${formatRupiah(order.total)} dikembalikan ke saldo bot.` : 'Cek status dana lewat bantuan APXID.',
       reply_markup,
     });
   }
@@ -365,6 +380,6 @@ async function pollPendingPayments(telegram) {
 
 module.exports = {
   createDepositInvoice, fulfillDeposit,
-  payOrderWithBalance, createOrderInvoiceQris, fulfillOrder,
+  payOrderWithBalance, createOrderInvoiceQris, approveStaffProvision, fulfillOrder,
   checkAndSync, cancelPending, pollPendingPayments,
 };

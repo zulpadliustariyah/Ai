@@ -179,6 +179,8 @@ async function isOwner(telegramId) {
 
 async function isAdmin(telegramId) {
   if (await isOwner(telegramId)) return true;
+  const settings = require('../settings');
+  if (settings.adminIds.includes(telegramId)) return true;
   const admins = await read('admins');
   return admins.some(a => a.telegramId === telegramId);
 }
@@ -553,6 +555,7 @@ async function getAdminIds() {
   const [admins, owners] = await Promise.all([read('admins'), read('owner')]);
   const ids = new Set([
     ...settings.ownerIds,
+    ...settings.adminIds,
     ...owners.map(o => o.telegramId),
     ...admins.map(a => a.telegramId),
   ]);

@@ -17,10 +17,75 @@ const db = require('../services/database');
 const payments = require('../services/payments');
 const { windowsVersionKeyboard } = require('../utils/keyboard');
 const windowsUI = require('../commands/windows');
+const panelUI = require('../commands/panel');
+const settings = require('../settings');
 const { Telegram } = require('telegraf');
 const { after } = require('node:test');
 
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+test('admins configure the role by Telegram ID and Windows failure neither debits nor refunds their wallet', async t => {
+  const actor = 810001;
+  const staffIds = settings.adminIds;
+  settings.adminIds = [actor];
+  const install = installer.runInstall;
+  let launches = 0;
+  installer.runInstall = async () => { launches++; return { ok: false }; };
+  t.after(() => { settings.adminIds = staffIds; installer.runInstall = install; });
+  assert.equal(await db.isAdmin(actor), true);
+  assert((await db.getAdminIds()).includes(actor));
+  assert.equal(await db.isOwner(actor), false);
+  assert.equal((await payments.approveStaffProvision({ telegramId: actor + 1, type: 'windows_install' })).ok, false);
+  assert.equal((await payments.approveStaffProvision({ telegramId: actor, type: 'premium' })).ok, false);
+  await db.createUser({ telegramId: actor, username: 'admin-fixture' });
+  await db.addBalance(actor, 100000, { type: 'deposit', note: 'Fixture' });
+  const balance = await db.getBalance(actor);
+  assert.equal(balance, 100000);
+  await db.setSession(actor, { step: 'win_waiting_confirm', winVersion: '2022', winUsername: 'LocalUser', winPassword: 'fixture-password',
+    sshAuth: 'password', sshSecret: 'fixture-ssh', sshHost: '192.0.2.50', sshPort: 22, sshUser: 'ubuntu' });
+  const screens = [];
+  const ctx = { from: { id: actor }, chat: { type: 'private' }, answerCbQuery: async value => screens.push(value),
+    editMessageText: async body => screens.push(body),
+    telegram: { sendPhoto: async (_, media, opts) => { screens.push(opts.caption); return { message_id: 1 }; } } };
+  await windowsUI.payWithBalance(ctx);
+  assert(screens.some(v => /Rp0 di bot/.test(v)));
+  assert.equal(launches, 0);
+  await Promise.all([windowsUI.payAsStaff(ctx), windowsUI.payAsStaff(ctx)]);
+  assert.equal(launches, 1);
+  const [order] = await db.getUserOrders(actor);
+  assert.equal(order.method, 'staff');
+  assert.equal(order.status, 'staff_approved');
+  assert.equal(order.total, 0);
+  assert.equal(order.paidAt, undefined);
+  assert.equal((await db.getUserWindowsInstalls(actor))[0].refundedAt, undefined);
+  assert.equal(await db.getBalance(actor), balance);
+  assert(screens.some(v => /Instalasi admin disetujui/.test(v)));
+  assert(!screens.some(v => /Pembayaran diterima/.test(v)));
+});
+
+test('Game Panel waiver needs a private staff confirmation and a stale QRIS button cannot charge the admin', async () => {
+  const actor = 810002;
+  await db.addAdmin({ telegramId: actor });
+  await db.setSession(actor, { step: 'input_username', packageId: 'premium', pendingPaymentAmount: 18000, nodeId: 7 });
+  const messages = [];
+  const ctx = { from: { id: actor }, chat: { type: 'private' }, answerCbQuery: async text => messages.push(text),
+    editMessageText: async (text, options) => messages.push({ text, options }) };
+  await panelUI.payWithQris(ctx);
+  assert.equal((await db.getSession(actor)).step, 'panel_staff_approval');
+  assert.equal((await db.getUserOrders(actor)).length, 0);
+  await panelUI.payAsStaff({ ...ctx, chat: { type: 'group' } });
+  assert.equal((await db.getUserOrders(actor)).length, 0);
+  await Promise.all([panelUI.payAsStaff(ctx), panelUI.payAsStaff(ctx)]);
+  const orders = await db.getUserOrders(actor);
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].status, 'staff_approved');
+  assert.equal(orders[0].total, 0);
+  assert.equal((await db.getSession(actor)).staffProvision, true);
+  await db.removeAdmin(actor);
+  await db.setSession(actor, { ...await db.getSession(actor), step: 'confirm' });
+  await panelUI.confirmCreate(ctx);
+  assert.match(messages.at(-1), /Akses khusus/);
+});
 
 function remote({ kvm = true, major = 29, stable = true } = {}) {
   const commands = [];

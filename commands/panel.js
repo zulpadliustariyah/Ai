@@ -302,7 +302,7 @@ async function selectNode(ctx, nodeId) {
   }
 
   await ctx.answerCbQuery();
-  await db.setSession(ctx.from.id, { ...session, step: 'input_username', nodeId: node.id, nodeName: node.name });
+  await db.setSession(ctx.from.id, { ...session, step: 'panel_checkout', nodeId: node.id, nodeName: node.name });
   return afterNodeChosen(ctx);
 }
 
@@ -331,7 +331,7 @@ async function selectSaleNodePackage(ctx, nodeId, tierId) {
   if (!tier) return ctx.answerCbQuery('Paket tidak ditemukan', { show_alert: true });
 
   await ctx.answerCbQuery();
-  await db.setSession(ctx.from.id, { ...session, step: 'input_username', pkgOverride: tier, pendingPaymentAmount: tier.price, pendingPaymentDesc: `Node ${saleConfig.displayName || nodeId} — ${tier.name}` });
+  await db.setSession(ctx.from.id, { ...session, step: 'panel_checkout', pkgOverride: tier, pendingPaymentAmount: tier.price, pendingPaymentDesc: `Node ${saleConfig.displayName || nodeId} — ${tier.name}` });
   return afterNodeChosen(ctx);
 }
 
@@ -356,6 +356,7 @@ async function afterNodeChosen(ctx) {
   }
 
   if (!amount || amount <= 0) {
+    await db.setSession(ctx.from.id, { ...session, step: 'input_username' });
     return promptUsernameInput(ctx);
   }
 
@@ -363,6 +364,17 @@ async function afterNodeChosen(ctx) {
 }
 
 async function promptPaymentMethod(ctx, amount, desc) {
+  if (await db.isAdmin(ctx.from.id)) {
+    const isPrivate = ctx.chat?.type === 'private';
+    const session = await db.getSession(ctx.from.id);
+    if (!session || session.paidOrderId) return ctx.answerCbQuery('Sesi habis.', { show_alert: true });
+    if (isPrivate) await db.setSession(ctx.from.id, { ...session, step: 'panel_staff_approval' });
+    const buttons = [[{ text: 'Batal', callback_data: 'panel_cancel' }]];
+    if (isPrivate) buttons.unshift([{ text: '✅ Lanjut sebagai admin · Rp0', callback_data: 'panel_pay_staff' }]);
+    return ctx.editMessageText(`${desc || 'Game Panel'}\n${isPrivate ?
+      'Rp0 di bot. Konfirmasi untuk melanjutkan konfigurasi panel.' : 'Buka chat pribadi dengan bot untuk membuat panel sebagai admin.'}`,
+    { reply_markup: { inline_keyboard: buttons } });
+  }
   const text = [
     `*💳 PEMBAYARAN*`,
     ``,
@@ -377,7 +389,12 @@ async function promptPaymentMethod(ctx, amount, desc) {
 async function payWithBalance(ctx) {
   const userId = ctx.from.id;
   const session = await db.getSession(userId);
-  if (!session || !session.pendingPaymentAmount) return ctx.answerCbQuery('Sesi habis', { show_alert: true });
+  if (!session || !session.pendingPaymentAmount || session.paidOrderId) return ctx.answerCbQuery('Sesi habis', { show_alert: true });
+  if (await db.isAdmin(userId)) {
+    await ctx.answerCbQuery();
+    return promptPaymentMethod(ctx, session.pendingPaymentAmount, session.pendingPaymentDesc);
+  }
+  if (session.step === 'panel_staff_approval') return ctx.answerCbQuery('Akses khusus Admin atau Owner.', { show_alert: true });
 
   const payments = require('../services/payments');
   const res = await payments.payOrderWithBalance({
@@ -391,14 +408,19 @@ async function payWithBalance(ctx) {
     return;
   }
   await ctx.answerCbQuery('✅ Pembayaran berhasil!', { show_alert: true });
-  await db.setSession(userId, { ...session, paid: true, paidOrderId: res.order.id });
+  await db.setSession(userId, { ...session, step: 'input_username', paid: true, paidOrderId: res.order.id });
   return promptUsernameInput(ctx);
 }
 
 async function payWithQris(ctx) {
   const userId = ctx.from.id;
   const session = await db.getSession(userId);
-  if (!session || !session.pendingPaymentAmount) return ctx.answerCbQuery('Sesi habis', { show_alert: true });
+  if (!session || !session.pendingPaymentAmount || session.paidOrderId) return ctx.answerCbQuery('Sesi habis', { show_alert: true });
+  if (await db.isAdmin(userId)) {
+    await ctx.answerCbQuery();
+    return promptPaymentMethod(ctx, session.pendingPaymentAmount, session.pendingPaymentDesc);
+  }
+  if (session.step === 'panel_staff_approval') return ctx.answerCbQuery('Akses khusus Admin atau Owner.', { show_alert: true });
 
   await ctx.editMessageText(loadingMessage('Membuat invoice QRIS\\.\\.\\.'), { parse_mode: 'MarkdownV2' });
 
@@ -419,6 +441,32 @@ async function payWithQris(ctx) {
   const caption = qrisInvoiceMessage({ title: 'PEMBAYARAN PANEL', amount: res.order.amount, fee: res.order.fee, total: res.order.total, reference: res.order.reference, expiresAt: res.order.expiresAt });
   try { await ctx.deleteMessage(); } catch (_) {}
   await ctx.replyWithPhoto(res.qrPhoto, { caption, parse_mode: 'MarkdownV2', reply_markup: qrisInvoiceKeyboard(res.order.id, 'menu_home').reply_markup });
+}
+
+const staffCheckouts = new Set();
+async function payAsStaff(ctx) {
+  const userId = ctx.from.id;
+  if (ctx.chat?.type !== 'private' || !await db.isAdmin(userId)) {
+    return ctx.answerCbQuery('Akses khusus Admin atau Owner di chat pribadi.', { show_alert: true });
+  }
+  if (staffCheckouts.has(userId)) return ctx.answerCbQuery('Konfirmasi sedang diproses.');
+  staffCheckouts.add(userId);
+  try {
+    const session = await db.getSession(userId);
+    if (session?.step !== 'panel_staff_approval' || !session.pendingPaymentAmount || session.paidOrderId) {
+      return ctx.answerCbQuery('Sesi habis. Mulai ulang.', { show_alert: true });
+    }
+    const res = await require('../services/payments').approveStaffProvision({
+      telegramId: userId, type: 'node_panel', description: session.pendingPaymentDesc || 'Game Panel',
+      meta: { nodeId: session.nodeId, packageId: session.packageId || null },
+    });
+    if (!res.ok) return ctx.answerCbQuery(res.msg, { show_alert: true });
+    await db.setSession(userId, { ...session, step: 'input_username', staffProvision: true, paidOrderId: res.order.id });
+    await ctx.answerCbQuery('✅ Pembuatan panel admin · Rp0');
+    return await promptUsernameInput(ctx);
+  } finally {
+    staffCheckouts.delete(userId);
+  }
 }
 
 async function promptUsernameInput(ctx) {
@@ -449,6 +497,7 @@ async function submitUsername(ctx, username) {
   const userId = ctx.from.id;
   const session = await db.getSession(userId);
   if (!session || session.step !== 'input_username') return;
+  if (session.pendingPaymentAmount > 0 && !session.paidOrderId) return ctx.reply('Selesaikan konfirmasi pesanan panel terlebih dahulu.');
 
   // Validate
   if (!/^[a-zA-Z0-9._]{4,16}$/.test(username)) {
@@ -520,7 +569,7 @@ async function submitPassword(ctx, password) {
     `💾 *RAM* : ${esc(formatMB(pkg?.ram))}`,
     `💻 *CPU* : ${pkg?.cpu || 'Unlimited'}%`,
     `💿 *Disk* : ${esc(formatMB(pkg?.disk))}`,
-    session.paidOrderId ? `💳 *Status Bayar* : ✅ Lunas` : ``,
+    session.staffProvision ? '⚙️ *Pembuatan admin* : Rp0 di bot' : session.paidOrderId ? `💳 *Status Bayar* : ✅ Lunas` : ``,
     ``,
     `Apakah data sudah benar?`,
   ].filter(Boolean).join('\n');
@@ -534,11 +583,30 @@ async function submitPassword(ctx, password) {
 }
 
 // ── Confirm and create panel ──────────────────────────────────────────────────
+const activeCreates = new Set();
 async function confirmCreate(ctx) {
+  const userId = ctx.from.id;
+  if (activeCreates.has(userId)) return ctx.answerCbQuery('Pembuatan panel sedang berjalan.');
+  activeCreates.add(userId);
+  try { return await createPanel(ctx); }
+  finally { activeCreates.delete(userId); }
+}
+
+async function createPanel(ctx) {
   const userId = ctx.from.id;
   const session = await db.getSession(userId);
   if (!session || session.step !== 'confirm') {
     return ctx.answerCbQuery('Sesi habis. Mulai ulang.', { show_alert: true });
+  }
+  if (session.staffProvision && (ctx.chat?.type !== 'private' || !await db.isAdmin(userId))) {
+    return ctx.answerCbQuery('Akses khusus Admin atau Owner di chat pribadi.', { show_alert: true });
+  }
+  if (session.staffProvision || session.paidOrderId || session.pendingPaymentAmount > 0) {
+    const order = session.paidOrderId && await db.getOrder(session.paidOrderId);
+    const expected = session.staffProvision ? 'staff_approved' : 'paid';
+    if (order?.telegramId !== userId || order.type !== 'node_panel' || order.status !== expected) {
+      return ctx.answerCbQuery('Pesanan panel belum dikonfirmasi.', { show_alert: true });
+    }
   }
 
   await ctx.editMessageText(loadingMessage('Membuat panel\\.\\.\\. Mohon tunggu\\!'), { parse_mode: 'MarkdownV2' });
@@ -1180,5 +1248,5 @@ module.exports = {
   showServerBackups, createServerBackupAction, downloadServerBackup, deleteServerBackupAction,
   promptResetPassword, confirmResetPassword,
   promptTransfer, submitTransferTarget, confirmTransfer,
-  selectSaleNodePackage, payWithBalance, payWithQris,
+  selectSaleNodePackage, payWithBalance, payWithQris, payAsStaff,
 };

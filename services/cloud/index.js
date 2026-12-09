@@ -11,25 +11,42 @@ const { createDNS } = require('./dns');
 const { createExperience } = require('./experience');
 const { createCare } = require('./care');
 const { createRdp } = require('./rdp');
+const { CloudSetupError, resolveCredentialKey, ensureSQLite } = require('./setup');
+const { createConfiguration } = require('./configuration');
 const legacy = require('../database');
 
 let current;
-function system() {
+function system({ initialize = false } = {}) {
   if (current) return current;
-  if (!process.env.CLOUD_CREDENTIAL_KEY) return null;
-  const keys = vault(process.env.CLOUD_CREDENTIAL_KEY, process.env.CLOUD_PREVIOUS_CREDENTIAL_KEY);
   const filename = process.env.CLOUD_DB_PATH ||
     path.join(process.env.DB_DIR || path.join(__dirname, '..', '..', 'database'), 'enterprise-cloud.sqlite');
+  if (initialize) ensureSQLite();
+  const credentialKey = resolveCredentialKey(filename, { initialize, configured: process.env.CLOUD_CREDENTIAL_KEY });
+  if (!credentialKey) return null;
+  if (!initialize) ensureSQLite();
+  const previous = process.env.CLOUD_PREVIOUS_CREDENTIAL_KEY;
+  if (previous && !/^[a-f0-9]{64}$/i.test(previous)) throw new CloudSetupError('CLOUD_PREVIOUS_CREDENTIAL_KEY harus berupa 64 karakter heksadesimal.');
+  const keys = vault(credentialKey, previous);
   const store = openStorage(filename);
   const rdp = createRdp({ store, vault: keys });
   const accounts = createAccounts({ store, vault: keys, adapter: adapterFor });
-  const commerce = createCommerce({
-    store, vault: keys, accounts, gateway: apexid, rdp, rdpSalesEnabled: process.env.CLOUD_RDP_SALES === 'true',
-    limits: { min: settings.payment.qrisMin, max: settings.payment.qrisMax },
-    salesEnabled: process.env.CLOUD_QRIS_SALES === 'true' && Boolean(process.env.APEXID_API_KEY) &&
-      settings.payment.enabled && settings.payment.baseUrl.startsWith('https://'),
+  const configuration = createConfiguration({
+    store, vault: keys, audit: accounts.audit, isAdmin: legacy.isAdmin, isOwner: legacy.isOwner,
+    probeKey: apexid.probeCloudKey,
+    gatewayAvailable: () => settings.payment.enabled && settings.payment.baseUrl.startsWith('https://'),
+    defaults: { vps: process.env.CLOUD_QRIS_SALES === 'true', rdp: process.env.CLOUD_RDP_SALES === 'true',
+      apiKey: process.env.APEXID_API_KEY },
   });
-  current = { accounts, commerce, rdp, dns: createDNS(accounts), experience: createExperience({ store, commerce }),
+  const gateway = {
+    createQris: options => apexid.createQris({ ...options, apiKey: configuration.apiKey() }),
+    checkStatus: options => apexid.checkStatus({ ...options, apiKey: configuration.apiKey() }),
+    getQrPhoto: apexid.getQrPhoto,
+  };
+  const commerce = createCommerce({
+    store, vault: keys, accounts, gateway, rdp, isStaff: legacy.isAdmin, canSell: configuration.canSell,
+    limits: { min: settings.payment.qrisMin, max: settings.payment.qrisMax },
+  });
+  current = { accounts, commerce, configuration, rdp, dns: createDNS(accounts), experience: createExperience({ store, commerce }),
     care: createCare({ store, vault: keys, accounts, commerce, isAdmin: legacy.isAdmin }),
     logs: (prefix = '', subject = null) => subject ?
       store.all('SELECT * FROM audit_logs WHERE action LIKE ? AND subject=? ORDER BY id DESC LIMIT 15', prefix + '%', subject) :

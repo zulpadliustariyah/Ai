@@ -14,7 +14,13 @@
 
 ## Konfigurasi admin
 
-- Gunakan Node.js 24, OpenSSL di server bot, dan konfigurasi akun Civo/QRIS dari [panduan V2](ENTERPRISE_CLOUD_V2.md). Penjualan RDP perlu `CLOUD_RDP_SALES=true` bersama `CLOUD_QRIS_SALES=true`; aktifkan setelah menguji satu pesanan resmi.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9005c2504623079ee3b2ad8af38b54efb0b5bc88adb40460eb85a90ee2c1e82b -->
+
+- Gunakan runtime bot dengan Node.js 24 dan OpenSSL untuk pemasangan desktop internal. Untuk akun dan token, buka **Panel Admin → Settings → API, Token & Cloud**. Setelah satu transaksi uji resmi berhasil, buka **Penjualan Cloud** untuk mengaktifkan VPS dan RDP Linux.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Siapkan image **Ubuntu 24.04 amd64 yang bersih** dan masih tersedia di Civo. Pakai minimal 2 vCPU, 4 GB RAM, 25 GB disk. VPS harus bisa mengambil paket Ubuntu dan bot serta pembeli perlu bisa menjangkau SSH TCP/22. Port TCP/3389 tidak diperlukan di firewall publik: xrdp hanya mendengar di loopback.
 - Pada **API & Cloud Management → Harga VPS**, lengkapi aturan paket biasa dengan `rdpImage` (ID image Civo dari Inventaris) dan `rdpSurcharge` (tambahan Rp setiap 30 hari; harus diisi, boleh 0). Paket VPS biasa tetap tersedia. Produk ini memasang desktop pada VPS baru, bukan melakukan perubahan otomatis pada VPS lama milik pelanggan.
 - Jika pemasangan belum lolos setelah 90 menit, bot menampilkan status perlu pemeriksaan. Setelah memperbaiki jaringan atau kondisi instance, admin dapat memilih **Pesanan VPS → Periksa ulang akses RDP**. Langkah ini hanya memeriksa VPS yang sama. Jangan buat VPS kedua ketika respons pembuatan Civo belum pasti; gunakan alur rekonsiliasi yang ada.

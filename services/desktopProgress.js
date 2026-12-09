@@ -9,8 +9,9 @@ const tracks = {
     compatible: ['VPS lolos pengecekan', 'Periksa pilihan dan biaya sebelum melanjutkan.'],
     incompatible: ['VPS belum kompatibel', 'Pengecekan gagal. Belum ada biaya yang ditagih.'],
     queued: ['Pembayaran diterima', 'Pemasangan Windows sedang disiapkan.'],
+    staff_queued: ['Instalasi admin disetujui', 'Pemasangan disiapkan. Tidak ada saldo yang dipotong.'],
     connect: ['Menghubungkan SSH', 'Menghubungkan bot ke VPS untuk pemasangan.'],
-    virtual: ['Memeriksa KVM', 'Memastikan kembali akses virtualisasi setelah pembayaran.'],
+    virtual: ['Memeriksa KVM', 'Memastikan kembali akses virtualisasi sebelum instalasi.'],
     docker: ['Menyiapkan Docker', 'Memastikan runtime dan port dapat digunakan.'],
     ports: ['Memeriksa port', 'Memastikan port konsol dan RDP tersedia pada VPS.'],
     image: ['Mengunduh image Docker', 'Mengambil image pemasang Windows.'],
@@ -29,7 +30,7 @@ const tracks = {
 };
 const milestones = {
   windows: [['connect','SSH'],['virtual','KVM'],['docker','DOCKER'],['image','IMAGE'],['launch','START'],['boot','KONSOL']],
-  linux: [['payment','BAYAR'],['provision','VPS'],['guest','XRDP'],['ready','SIAP']],
+  linux: [['payment','PESAN'],['provision','VPS'],['guest','XRDP'],['ready','SIAP']],
 };
 const aliases = { precheck: 'virtual', compatible: 'virtual', ports: 'docker' };
 const completed = new Set(['boot', 'ready', 'compatible']);

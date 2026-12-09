@@ -24,7 +24,7 @@ async function handleText(ctx) {
 
   const session = await db.getSession(from.id);
   if (!session) return;
-  if (session.step?.startsWith('win_') && ctx.chat?.type !== 'private') return;
+  if ((session.step?.startsWith('win_') || session.staffProvision) && ctx.chat?.type !== 'private') return;
 
   try {
     switch (session.step) {

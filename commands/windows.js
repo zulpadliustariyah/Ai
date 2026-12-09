@@ -26,12 +26,13 @@ const checkouts = new Set();
 
 // ── STEP 0: Offer / info screen ─────────────────────────────────────────────
 async function showWindowsOffer(ctx, privateConsole = false) {
+  const staff = await db.isAdmin(ctx.from.id);
   const text = [
     `*🪟 INSTALL WINDOWS DI VPS \\(DOCKER\\)*`,
     ``,
     `Jasa install Windows di dalam Docker di VPS kamu sendiri, pakai project open\\-source *dockur/windows*\\.`,
     ``,
-    `💵 *Biaya jasa* : ${esc(formatRupiah(settings.windowsInstallPrice))}`,
+    `💵 *Biaya jasa* : ${staff ? 'Rp0 di bot untuk admin' : esc(formatRupiah(settings.windowsInstallPrice))}`,
     ``,
     `${esc(DIVIDER)}`,
     `⚠️ *WAJIB DIBACA — SYARAT VPS*`,
@@ -42,7 +43,7 @@ async function showWindowsOffer(ctx, privateConsole = false) {
     `• Disarankan pakai VPS baru/kosong \\(port web\\-viewer & RDP akan dipakai penuh oleh Windows\\)\\.`,
     `${esc(DIVIDER)}`,
     ``,
-    `Prosesnya: pilih versi Windows → cek VPS gratis → bayar → bot memasang dan menampilkan kartu kemajuan\\.`,
+    `Prosesnya: pilih versi Windows → cek VPS gratis → ${staff ? 'konfirmasi admin' : 'bayar'} → bot memasang dan menampilkan kartu kemajuan\\.`,
     ...(privateConsole ? ['Konsol pemasangan dan RDP hanya dapat diakses lewat terowongan SSH\\.'] : []),
   ].join('\n');
   await ctx.editMessageText(text, { parse_mode: 'MarkdownV2', reply_markup: kb.windowsOfferKeyboard(privateConsole).reply_markup });
@@ -299,6 +300,7 @@ async function runPrecheckAndShow(ctx) {
   }
 
   await db.setSession(from.id, { ...session, step: 'win_waiting_confirm' });
+  const staff = await db.isAdmin(from.id);
   await image('compatible');
   const f = session;
   await edit(
@@ -313,12 +315,12 @@ async function runPrecheckAndShow(ctx) {
       `🔌 Port : Web \`${f.winWebPort}\` / RDP \`${f.winRdpPort}\``,
       `🌐 VPS : \`${esc(f.sshUser)}@${esc(f.sshHost)}:${f.sshPort}\` \\(${f.sshAuth === 'key' ? 'private key' : 'password'}\\)`,
       ``,
-      `💵 *Biaya* : ${esc(formatRupiah(settings.windowsInstallPrice))}`,
+      `💵 *Biaya* : ${staff ? 'Rp0 di bot untuk admin' : esc(formatRupiah(settings.windowsInstallPrice))}`,
       ``,
       `${esc(DIVIDER)}`,
-      `⚠️ Setelah bayar, bot langsung SSH ke VPS dan menjalankan instalasi *tanpa konfirmasi lagi*\\. Proses download \\+ install Windows sendiri berjalan otomatis di background setelah container jalan \\(bisa 10\\-40 menit\\)\\.`,
+      `⚠️ Setelah ${staff ? 'konfirmasi' : 'bayar'}, bot terhubung ke VPS melalui SSH dan menjalankan instalasi\\. Proses berlanjut setelah container berjalan\\.`,
     ].join('\n'),
-    { reply_markup: kb.windowsConfirmKeyboard().reply_markup }
+    { reply_markup: kb.windowsConfirmKeyboard(staff).reply_markup }
   );
 }
 
@@ -338,6 +340,7 @@ function buildOrderMeta(session) {
 
 async function payWithBalance(ctx) {
   const from = ctx.from;
+  if (await db.isAdmin(from.id)) return showStaffCheckout(ctx);
   const session = await db.getSession(from.id);
   if (!session || session.step !== 'win_waiting_confirm' || !(session.sshSecret || session.sshSecretEnvelope)) {
     return ctx.answerCbQuery('Sesi habis, mulai ulang.', { show_alert: true });
@@ -365,6 +368,7 @@ async function payWithBalance(ctx) {
 
 async function payWithQris(ctx) {
   const from = ctx.from;
+  if (await db.isAdmin(from.id)) return showStaffCheckout(ctx);
   const session = await db.getSession(from.id);
   if (!session || session.step !== 'win_waiting_confirm' || !(session.sshSecret || session.sshSecretEnvelope)) {
     return ctx.answerCbQuery('Sesi habis, mulai ulang.', { show_alert: true });
@@ -386,6 +390,35 @@ async function payWithQris(ctx) {
   await ctx.replyWithPhoto(res.qrPhoto, { caption, parse_mode: 'MarkdownV2', reply_markup: kb.qrisInvoiceKeyboard(res.order.id, 'menu_store').reply_markup });
 }
 
+async function showStaffCheckout(ctx) {
+  const session = await db.getSession(ctx.from.id);
+  if (ctx.chat?.type !== 'private' || session?.step !== 'win_waiting_confirm') {
+    return ctx.answerCbQuery('Lanjutkan dari chat pribadi dan ulangi pengecekan VPS.', { show_alert: true });
+  }
+  await ctx.answerCbQuery();
+  return ctx.editMessageText('Instal Windows sebagai admin · Rp0 di bot. Konfirmasi untuk mulai instalasi pada VPS yang sudah diperiksa.',
+    { reply_markup: kb.windowsConfirmKeyboard(true).reply_markup });
+}
+
+async function payAsStaff(ctx) {
+  const telegramId = ctx.from.id;
+  if (ctx.chat?.type !== 'private' || !await db.isAdmin(telegramId)) {
+    return ctx.answerCbQuery('Akses khusus Admin atau Owner di chat pribadi.', { show_alert: true });
+  }
+  const session = await db.getSession(telegramId);
+  if (session?.step !== 'win_waiting_confirm' || !(session.sshSecret || session.sshSecretEnvelope)) {
+    return ctx.answerCbQuery('Sesi habis, mulai ulang.', { show_alert: true });
+  }
+  const res = await payments.approveStaffProvision({
+    telegramId, type: 'windows_install', description: `Jasa Install Windows (${windowsInstaller.versionLabel(session.winVersion)})`,
+    meta: buildOrderMeta(session),
+  });
+  if (!res.ok) return ctx.answerCbQuery(res.msg, { show_alert: true });
+  await db.clearSession(telegramId);
+  try { await ctx.answerCbQuery('Instalasi admin · Rp0'); } catch { /* expired callback */ }
+  await payments.fulfillOrder(res.order, ctx.telegram);
+}
+
 async function showInstallHistory(ctx) {
   await ctx.answerCbQuery();
   const prior = await db.getUserWindowsInstalls(ctx.from.id, 15);
@@ -400,11 +433,12 @@ async function showInstallProgress(ctx, id) {
   await ctx.answerCbQuery();
   const order = /^ORD\d+$/.test(id) && await db.getOrder(id);
   if (!order || order.type !== 'windows_install' || order.telegramId !== ctx.from.id) return ctx.reply('Pesanan tidak ditemukan.');
+  if (order.method === 'staff' && !await db.isAdmin(ctx.from.id)) return ctx.reply('Akses khusus Admin atau Owner.');
   const record = (await db.getUserWindowsInstalls(ctx.from.id, 100)).find(v => v.orderId === id);
-  if (!record && order.status !== 'paid') return ctx.reply('Instalasi menunggu pembayaran atau invoice sudah ditutup.');
+  if (!record && !['paid', 'staff_approved'].includes(order.status)) return ctx.reply('Instalasi menunggu pembayaran atau invoice sudah ditutup.');
   const stage = record?.status === 'running' ? 'boot' : record?.status === 'failed' ? (record.refundedAt ? 'refunded' : 'failed') :
-    record?.progressStage || 'queued';
-  const detail = stage === 'boot' ? installAccess(order.meta || {}, record) : (stage === 'queued' && !record ?
+    record?.progressStage || (order.method === 'staff' ? 'staff_queued' : 'queued');
+  const detail = stage === 'boot' ? installAccess(order.meta || {}, record) : (!record ?
     'Belum ada catatan VPS terhubung. Hubungi bantuan bila status tidak berubah.' : '');
   return progressSender(ctx.telegram, ctx.from.id, 'windows', windowsInstaller.versionLabel(order.meta?.winVersion))(stage, {
     detail, reply_markup: { inline_keyboard: [[{ text: 'Perbarui status', callback_data: 'win_progress_' + id }],
@@ -424,5 +458,5 @@ function checkout(handler) {
 module.exports = {
   showWindowsOffer, startWizard, selectVersion, versionsPage, showInstallHistory, showInstallProgress,
   submitSpecs, submitCreds, submitPorts, submitSshInfo, submitSshSecret,
-  payWithBalance: checkout(payWithBalance), payWithQris: checkout(payWithQris),
+  payWithBalance: checkout(payWithBalance), payWithQris: checkout(payWithQris), payAsStaff: checkout(payAsStaff),
 };

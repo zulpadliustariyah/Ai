@@ -41,14 +41,17 @@ function makeBootstrap(key, hashPassword = password => execFileSync('openssl', [
   return { script, password, healthKey: health.private, pin };
 }
 
-function supportsOffer(rule, image, size) {
-  return rule?.rdpImage === image.id && Number.isSafeInteger(rule.rdpSurcharge) && rule.rdpSurcharge >= 0 &&
-    size.cpu_cores >= 2 && size.ram_mb >= 4096 && size.disk_gb >= 25 &&
+function supportsDesktop(image, size) {
+  return size.cpu_cores >= 2 && size.ram_mb >= 4096 && size.disk_gb >= 25 &&
     /ubuntu/i.test([image.distribution, image.name, image.id].join(' ')) &&
     /24\.04|\bnoble\b/i.test([image.version, image.name, image.id].join(' ')) &&
     (!image.arch || ['amd64','x86_64','x86-64'].includes(String(image.arch).toLowerCase()));
 }
 
+function supportsOffer(rule, image, size) {
+  return rule?.rdpImage === image.id && Number.isSafeInteger(rule.rdpSurcharge) &&
+    rule.rdpSurcharge >= 0 && supportsDesktop(image, size);
+}
 function publicIPv4(host) {
   if (!isIPv4(host)) return false;
   const [a,b,c] = host.split('.').map(Number);
@@ -205,4 +208,4 @@ function createRdp({ store, vault, now = Date.now, probe = probeRdp }) {
   return { stage, attach, access, status, markDelivered, revoke, retry, poll };
 }
 
-module.exports = { productName, buyerKey, makeBootstrap, supportsOffer, publicIPv4, probeRdp, createRdp };
+module.exports = { productName, buyerKey, makeBootstrap, supportsDesktop, supportsOffer, publicIPv4, probeRdp, createRdp };

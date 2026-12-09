@@ -185,7 +185,7 @@ function createCare({ store, vault, accounts, commerce, isAdmin, now = Date.now 
     const c = row.config;
     const text = [
       'APXID • Profil VPS', `ID pesanan: ${id}`, `Alias: ${aliases(customer)[id] || '-'}`, `Hostname: ${c.hostname}`,
-      `Provider: ${c.provider} / ${c.region}`, `Paket: ${c.tier} · ${c.days} hari`, `OS: ${c.os}`,
+      `Provider: ${c.provider} / ${c.region}`, c.staffProvision ? 'Pembuatan layanan oleh admin' : `Paket: ${c.tier} · ${c.days} hari`, `OS: ${c.os}`,
       `Spesifikasi: ${c.cpu} vCPU · ${c.ram} MB RAM · ${c.storage} GB`,
       `Status provider: ${vps.status || '-'}`, `IP publik: ${isIP(vps.publicIp) ? vps.publicIp : '-'}`,
     ];

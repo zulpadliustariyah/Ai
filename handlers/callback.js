@@ -176,6 +176,7 @@ async function handleCallback(ctx) {
     if (data === 'panel_pay_qris') {
       return panelCmd.payWithQris(ctx);
     }
+    if (data === 'panel_pay_staff') return panelCmd.payAsStaff(ctx);
 
     // ── Install Windows (Docker VPS) ────────────────────────────────────────
     if (data === 'store_windows' || data === 'store_windows_private') {
@@ -198,6 +199,7 @@ async function handleCallback(ctx) {
     if (data === 'win_pay_qris') {
       return windowsCmd.payWithQris(ctx);
     }
+    if (data === 'win_staff') return windowsCmd.payAsStaff(ctx);
 
     // ── Katalog Produk ───────────────────────────────────────────────────────
     if (data === 'store_catalog') {

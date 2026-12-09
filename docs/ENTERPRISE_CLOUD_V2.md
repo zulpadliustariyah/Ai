@@ -23,21 +23,39 @@ V2 merutekan callback `ec:` ke `commands/cloud.js`, lalu ke layanan akun, DNS, a
 
 ## Persiapan bot
 
-1. Jalankan bot dengan **Node.js 24** untuk modul SQLite V2. Fitur lama masih dapat berjalan pada versi Node yang didukung sebelumnya jika modul V2 belum dikonfigurasi.
-2. Siapkan `BOT_TOKEN` dan admin yang memang berwenang. Buat kunci acak 32 byte, misalnya dengan `openssl rand -hex 32`, dan simpan hasilnya sebagai `CLOUD_CREDENTIAL_KEY` lewat secret manager. Simpan kunci terpisah dari backup database. Jangan commit kunci.
-3. Atur `CLOUD_DB_PATH` ke volume persisten bila diperlukan. Defaultnya `database/enterprise-cloud.sqlite` atau file dengan nama sama di bawah `DB_DIR`. Backup database SQLite dengan mekanisme backup SQLite atau saat bot dihentikan. Pemulihan juga memerlukan kunci yang sesuai.
-4. Buka **API & Cloud Management → Tambah Akun API** di chat pribadi. Bot menguji token sebelum menyimpan. Untuk Cloudflare gunakan token pengguna dengan akses Zone Read dan DNS Edit pada zone terkait. Gunakan token berizin sesuai operasi untuk layanan lain. Jika pesan token belum terhapus, hapus dari kedua sisi dan cabut token bila sudah dibagikan.
-5. Untuk mengganti token provider, gunakan **Ganti token**. `CLOUD_PREVIOUS_CREDENTIAL_KEY` dapat mempertahankan kemampuan membaca envelope dari kunci lama selama transisi; menyetel kunci baru saja tidak mengenkripsi ulang data lama. Jangan cabut kunci lama sebelum seluruh envelope yang masih dipakai telah dipindahkan atau diterbitkan ulang.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:22fae7218db3dc675f767ccd43c66323f88c0367d5ea3d95f44f364584d49d21 -->
+
+1. Gunakan **Node.js 24** di Pterodactyl. Jalankan bot seperti biasa dan masuk dengan akun Telegram yang sudah berperan **Admin** atau **Owner**. Untuk instalasi bot yang benar-benar baru, token Telegram dan Owner pertama tetap dibutuhkan agar bot bisa mulai dan mengenali siapa yang berwenang.
+2. Di chat pribadi bot, buka **Panel Admin → Settings → API, Token & Cloud**. Untuk instalasi cloud baru, bot menyiapkan kunci enkripsi secara otomatis. Tidak perlu menjalankan perintah OpenSSL, mengisi kunci, atau mengedit `settings.js` untuk menambahkan akun cloud.
+3. Pilih **Tambah Akun API**, pilih provider, beri nama akun, lalu kirim token dan konfirmasi setelah lolos uji koneksi. Untuk Cloudflare gunakan token pengguna dengan akses Zone Read dan DNS Edit untuk zone terkait. Jika pesan token masih terlihat, hapus dari kedua sisi dan cabut token bila sudah dibagikan.
+4. Untuk mengganti atau menonaktifkan token, buka **Kelola Akun & Token** dan pilih akun. Untuk Civo dan Linode, token pengganti harus berasal dari akun cloud yang sama. Untuk akun berbeda, gunakan **Tambah Akun API**.
+5. Simpan database dan kunci pada penyimpanan persisten. Lokasi default kunci otomatis: `database/enterprise-cloud.sqlite.key`. Simpan backup kunci terpisah. Instalasi lama tetap memakai kunci yang sudah dipakai; jika kunci hilang, pulihkan pasangan database dan kunci dari backup. Jika ada rotasi kunci sebelumnya, pertahankan pula kunci lama yang masih dibutuhkan untuk membaca data.
+
+### Membuat layanan sebagai admin
+
+Di **API, Token & Cloud → Buat layanan admin · Rp0**, pilih VPS Civo, RDP Linux, instalasi Windows, atau Game Panel. Bot tidak memotong saldo atau menerbitkan invoice. Provider cloud tetap dapat menagih server. RDP Linux berjalan langsung di VPS; instalasi Windows memerlukan VPS milik sendiri yang lolos pengecekan KVM.
+
+Akun **Linode / Akamai** yang tersimpan langsung tersedia di **Buat VPS Linode**. Gunakan **Batas Biaya Linode** untuk membatasi perkiraan biaya bulanan per VPS termasuk backup.
+
+### Mengatur penjualan dari bot
+
+Buka **API, Token & Cloud → Penjualan Cloud**. Owner dapat menambahkan atau mengganti kunci QRIS ApexID setelah bot menguji koneksi. Kunci ini digunakan untuk Cloud Store; pembayaran lama di luar Cloud Store tetap memakai konfigurasi gateway lama. Selesaikan invoice aktif atau kasus pembayaran yang masih diperiksa sebelum mengganti kunci.
+
+Setelah transaksi uji resmi berhasil, Admin atau Owner dapat mengaktifkan penjualan VPS dan RDP Linux dari menu yang sama. Jeda penjualan menghentikan invoice baru; pelanggan yang sudah membayar masih dapat memproses pesanan. Konfigurasi gateway terdahulu tetap menjadi bawaan sampai ada pengaturan dari Telegram.
 
 ## Menyiapkan penjualan Civo
 
 - Tambahkan akun Civo dan baca **Inventaris**. Pilih ID network/firewall per region. Review isolasi antarpelanggan dan izin akses SSH sebelum membuka katalog publik.
 - Isi **Harga VPS** per akun, region dan ukuran. `monthlyUsd` adalah biaya paket bulanan yang sudah memasukkan biaya publik IPv4 dan bandwidth yang berlaku. Isi `fx`, margin, biaya operasional per 30 hari, penyesuaian region dan minimum rupiah. `promo: 0` menonaktifkan promo. Promo positif dapat menurunkan harga di bawah modal; harga tetap dibatasi minimum produk Rp5.000. Tier menaikkan harga secara default; `multiplier` mengatur pengali per paket bila diisi.
-- Verifikasi kontrak gateway dengan transaksi uji resmi sebelum mengatur `CLOUD_QRIS_SALES=true`. V2 membutuhkan `APEXID_API_KEY` eksplisit dan base URL HTTPS. App mencocokkan referensi invoice, status terautentikasi dan nominal bayar dari respons status. Respons yang tidak cocok masuk `payment_review`; transaksi tidak memicu provisioning.
+- Uji pembayaran melalui gateway sebelum membuka penjualan publik. Bot mencocokkan referensi invoice, status terautentikasi, dan nominal bayar. Respons yang tidak cocok masuk `payment_review` dan tidak memicu provisioning.
 - Pelanggan melihat konfigurasi dan harga, membayar QRIS, lalu menekan konfirmasi provisioning. Penjualan memakai akun, region, image, ukuran dan network yang sama seperti penawaran akhir. Bot membaca ulang kapasitas sebelum memanggil Civo.
 - Bila stok berubah sebelum pembuatan, pelanggan dapat menyetujui konfigurasi lain dengan harga yang sama. Refund yang diproses melalui penyedia pembayaran dapat dicatat di Telegram dengan referensi unik. Pencatatan ini tidak memindahkan dana.
 - Jika create tidak pasti, jangan kirim create kedua. Setelah dua menit, admin bisa menjalankan **Rekonsiliasi Civo**; sistem mencari pasangan hostname dan tag unik pada akun/region yang sama. Jika tidak ada kecocokan tunggal, lock tetap aktif. Cocokkan status di Civo sebelum penanganan manual.
 - Masa layanan ditampilkan dari tanggal pembayaran. Penghentian, perpanjangan penagihan dan penutupan otomatis pada akhir durasi masih perlu kebijakan operasional. Replacement mencatat ID lama dan baru serta mempertahankan VPS lama.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Cakupan dan verifikasi
 

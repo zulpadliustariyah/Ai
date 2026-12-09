@@ -4,6 +4,7 @@ node_modules/
 !.env.example
 logs/
 database/enterprise-cloud.sqlite*
+database/*.sqlite.key*
 database/.receipt-delivery/
 
 database/.windows-key*
