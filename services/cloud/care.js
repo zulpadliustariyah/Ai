@@ -234,10 +234,13 @@ function createCare({ store, vault, accounts, commerce, isAdmin, now = Date.now 
       if (item.kind === 'ready') {
         const linked = store.get(`SELECT c.provider_id,o.state FROM cloud_instances c JOIN orders o ON o.id=c.order_id WHERE c.order_id=?`, item.subject);
         if (linked?.provider_id !== item.provider_id || linked.state !== 'active') { remove(); return; }
+        const status = await commerce.sendAccess(telegram, item.recipient, item.subject, { providerId: item.provider_id });
+        if (status === 'waiting' || status === 'busy') throw new Error('Access delivery pending');
+        remove();
+        return;
       }
-      const callback = item.kind === 'ticket' ? `ec:ticket:${item.subject}:${item.staff ? 'staff' : 'mine'}` : 'ec:vps:' + item.subject;
-      const message = item.kind === 'ticket' ? '🎫 Ada pembaruan pada tiket APXID.' : '✅ VPS aktif dan IP publik tersedia di Civo.';
-      await telegram.sendMessage(item.recipient, message, {
+      const callback = `ec:ticket:${item.subject}:${item.staff ? 'staff' : 'mine'}`;
+      await telegram.sendMessage(item.recipient, '🎫 Ada pembaruan pada tiket APXID.', {
         protect_content: true, reply_markup: { inline_keyboard: [[{ text: 'Buka di APXID', callback_data: callback }]] },
       });
       remove();

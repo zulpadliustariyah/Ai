@@ -142,6 +142,21 @@ const migrations = [`
   CREATE INDEX order_state ON orders(state, updated_at);
 `, `
   CREATE TABLE cloud_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+`, `
+  CREATE TABLE cloud_access_sends (
+    order_id TEXT NOT NULL REFERENCES cloud_instances(order_id), provider_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('sending','sent','uncertain')),
+    claim TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(order_id,provider_id)
+  );
+`, `
+  CREATE TABLE warranty_checks (
+    claim_id TEXT PRIMARY KEY REFERENCES warranty_claims(id),
+    provider_id TEXT NOT NULL, automatic INTEGER NOT NULL CHECK(automatic IN (0,1)),
+    verdict TEXT NOT NULL, provider_status TEXT,
+    checked_at INTEGER, first_fault_at INTEGER, next_at INTEGER
+  );
+  CREATE INDEX warranty_check_due ON warranty_checks(next_at) WHERE next_at IS NOT NULL;
 `];
 
 function parseKey(value) {

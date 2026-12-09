@@ -84,7 +84,8 @@ function civo(request) {
       const available = candidates.filter(s => s.cpu_cores <= cpu && s.ram_mb <= ram && s.disk_gb <= disk);
       const catalog = list(images).filter(i => /^available$/i.test(i.state) && typeof i.id === 'string')
         .map(i => ({ id: i.id, name: i.label || i.name || i.id, bytes: i.disk_image_size_bytes,
-          distribution: i.distribution, version: i.version, arch: i.architecture || i.arch }));
+          slug: i.name, distribution: i.distribution, version: i.version, arch: i.architecture || i.arch,
+          username: i.default_username }));
       const state = !(slots && ip && available.length && catalog.length) ? 'OUT OF STOCK' :
         slots < 3 || ip < 3 || candidates.length !== available.length ? 'LIMITED' : 'AVAILABLE';
       return {
@@ -107,8 +108,8 @@ function civo(request) {
     async create(config) {
       const result = await request('/instances', { method: 'POST', body: {
         count: 1, hostname: config.hostname, size: config.size, region: config.region,
-        source_type: 'diskimage', source_id: config.image, network_id: config.network,
-        firewall_id: config.firewall, public_ip: config.product === 'rdp' ? 'create' : 'true', tags: config.tag,
+        template_id: config.image, source_type: 'diskimage', source_id: config.image, network_id: config.network,
+        firewall_id: config.firewall, public_ip: 'create', tags: config.tag,
         ...(config.sshKey && { ssh_key_id: config.sshKey }),
         ...(config.product === 'rdp' && { script: config.script }),
       } });

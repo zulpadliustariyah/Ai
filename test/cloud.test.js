@@ -14,6 +14,7 @@ const { createCommerce, quote } = require('../services/cloud/commerce');
 const { createConfiguration } = require('../services/cloud/configuration');
 const { createDNS, recordInput, propagation } = require('../services/cloud/dns');
 const { createUI } = require('../commands/cloud');
+const { createPanel } = require('../commands/cloud-panel');
 const { resolveCredentialKey } = require('../services/cloud/setup');
 const { createExperience, matchOffers, csvCell } = require('../services/cloud/experience');
 const { createCare } = require('../services/cloud/care');
@@ -47,11 +48,11 @@ async function fixture(t) {
     }
     let data;
     if (p === '/v2/regions') data = [{ code: 'TEST1', default: true, out_of_capacity: false, features: { iaas: true } }];
-    else if (p === '/v2/quota') data = state.quotaBroken ? { ...quota, ram_mb_limit: null } : quota;
-    else if (p === '/v2/sizes') data = [{ name: 'g3.small', selectable: true, cpu_cores: 2, ram_mb: 4096, disk_gb: 64 }];
+    else if (p === '/v2/quota') data = state.quotaBroken ? { ...quota, ram_mb_limit: null } : { ...quota, ...state.quota };
+    else if (p === '/v2/sizes') data = state.sizes || [{ name: 'g3.small', selectable: true, cpu_cores: 2, ram_mb: 4096, disk_gb: 64 }];
     else if (p === '/v2/disk_images') data = state.images || [{ id: 'ubuntu', state: 'available', name: 'Ubuntu' }];
     else if (p === '/v2/networks') data = [{ id: 'net-a' }];
-    else if (p === '/v2/firewalls') data = [{ id: 'fw-a', network_id: 'net-a' }];
+    else if (p === '/v2/firewalls') data = state.firewalls || [{ id: 'fw-a', network_id: 'net-a' }];
     else if (p === '/v2/sshkeys') data = [];
     else if (p === '/v2/instances' && req.method === 'POST') {
       state.creates.push(input);
@@ -61,7 +62,10 @@ async function fixture(t) {
       if (state.uncertain) { res.destroy(); return; }
       data = instance;
     } else if (p === '/v2/instances') data = { items: state.instances, pages: 1 };
-    else if (p.startsWith('/v2/instances/') && req.method === 'GET') data = state.instances.find(i => i.id === p.split('/').at(-1));
+    else if (p.startsWith('/v2/instances/') && req.method === 'GET') {
+      const vm = state.instances.find(i => i.id === p.split('/').at(-1));
+      if (vm && !state.detailsUnavailable) data = { ...vm, status: state.detailStatuses?.shift() || vm.status };
+    }
     else if (p === '/client/v4/user/tokens/verify') data = { success: true, result: { status: 'active' } };
     else if (p === '/client/v4/zones') data = { success: true, result: [{ id: 'z1', name: 'example.test' }], result_info: { total_pages: 1 } };
     else if (p.startsWith('/client/v4/zones/z1/dns_records')) {
@@ -101,7 +105,7 @@ async function fixture(t) {
   let time = Date.now();
   const now = () => time;
   const accounts = createAccounts({ store, vault: encryption, adapter, now });
-  const commerce = createCommerce({ store, vault: encryption, accounts, gateway, now, salesEnabled: true });
+  const commerce = createCommerce({ store, vault: encryption, accounts, gateway, now, salesEnabled: true, isStaff: async id => id === 5 });
   async function add(owner, provider, name = 'Test') {
     const d = await accounts.validateDraft({ owner, provider, actor: 5, token: 'fixture-only-token' });
     accounts.save(owner, provider, name, d.sealed, d.info, d.id, 5);
@@ -235,6 +239,8 @@ sqliteTest('private admin provisions VPS and Linux RDP without a payment while r
   state.quotaBroken = false;
   await Promise.all([commerce.provision(5,id), commerce.provision(5,id)]);
   assert.equal(state.creates.length, 1);
+  assert.equal(state.creates[0].template_id, 'ubuntu');
+  assert.equal(state.creates[0].public_ip, 'create');
   assert.equal(commerce.myOrder(5,id).state, 'active');
   assert.equal(commerce.warranty(id), null);
   assert.throws(() => commerce.recordRefund(5,id,'ref-123'), /Pesanan/);
@@ -251,6 +257,134 @@ sqliteTest('private admin provisions VPS and Linux RDP without a payment while r
   assert.equal(rdpOrder.state, 'active', JSON.stringify(store.all('SELECT action,outcome FROM audit_logs ORDER BY id DESC LIMIT 6')));
   assert.match(state.creates[1].script, /apx-rdp-health/);
   assert.equal(commerce.payment(desktop), undefined);
+});
+
+sqliteTest('VPS opens with prices and specs, then offers OS; guided price and admin VPS use live Civo choices', async t => {
+  const { key, now, state, store, accounts, add, gateway } = await fixture(t);
+  const id = await add(0, 'civo', 'Demo Civo');
+  state.images = [
+    { id:'ubuntu', state:'available', name:'ubuntu-noble', distribution:'ubuntu', version:'24.04' },
+    { id:'jammy', state:'available', name:'ubuntu-jammy', distribution:'ubuntu', version:'22.04' },
+    { id:'debian', state:'available', name:'Debian 12', distribution:'debian', version:'12' },
+  ];
+  state.sizes = [
+    { name:'g3.xsmall', selectable:true, cpu_cores:1, ram_mb:1024, disk_gb:25 },
+    { name:'g3.small', selectable:true, cpu_cores:2, ram_mb:4096, disk_gb:64 },
+    { name:'g3.high', selectable:true, cpu_cores:8, ram_mb:32768, disk_gb:200 },
+  ];
+  state.quota = { ram_mb_limit: 65536 };
+  let selling = false;
+  const db = { isAdmin: async uid => uid === 5 };
+  const commerce = createCommerce({ store, accounts, gateway, vault: vault(key), now, isStaff: db.isAdmin, canSell: () => selling });
+  const configuration = { canSell: () => selling, gatewayStatus: () => ({ ready: selling }) };
+  const ui = createUI({ getSystem: () => ({ accounts, commerce, configuration }), db, now });
+  let screen;
+  const click = (uid, data) => ui.callback({ from:{ id:uid }, chat:{ type:'private' }, callbackQuery:{ data, message:{ text:'Previous' } },
+    answerCbQuery:async()=>{}, reply:read, editMessageText:read });
+  const enter = (uid,text) => ui.text({ from:{ id:uid }, chat:{ type:'private' }, message:{ text }, reply:read });
+  const buttons = () => screen.opts.reply_markup.inline_keyboard.flat();
+  const pick = (uid, label) => click(uid, buttons().find(b => label.test(b.text)).callback_data);
+  async function read(text,opts) { screen={ text, opts }; }
+
+  await click(5,'ec:catcheck');
+  await pick(5,/Demo Civo/);
+  assert.match(screen.text,/Belum ada harga: 3/);
+  await click(5,'ec:pricepick');
+  assert.match(screen.text,/Demo Civo · TEST1/);
+  const planButton = buttons().find(b => /g3.small · 2 core · 4 GB RAM · 64 GB disk/.test(b.text));
+  assert(planButton, 'the only account and region are skipped, specifications are the first choice');
+  await click(5,planButton.callback_data);
+  await enter(5,'100000 90000');
+  assert.match(screen.text,/minimal sama dengan modal/);
+  await enter(5,'100000 125000');
+  assert.match(screen.text,/SUBSLOW: Rp125\.000/);
+  assert.match(screen.text,/MEDIUM: Rp156\.250/);
+  await pick(5,/Konfirmasi/);
+  assert.match(screen.text,/Harga VPS tersimpan/);
+  await click(7,'ec:tiers');
+  assert.match(screen.text,/Rp125\.000 \/ 30 hari · 2 core · 4 GB RAM · 64 GB disk/);
+  assert.match(screen.text,/3 pilihan OS/);
+  assert.equal(buttons().filter(b => /Rp125\.000/.test(b.text)).length,1);
+  await pick(7,/Pilih region/);
+  await pick(7,/^TEST1$/);
+  assert.match(screen.text,/Region: TEST1/);
+  await pick(7,/Pilih RAM/);
+  assert(buttons().some(b => b.text === '1 GB RAM'));
+  await pick(7,/32 GB RAM/);
+  assert.match(screen.text,/RAM: 32 GB/);
+  await pick(7,/Ukuran Civo tanpa harga/);
+  assert(buttons().some(b => /32 GB RAM/.test(b.text)));
+  assert(!buttons().some(b => /Lanjut beli/.test(b.text)));
+  await pick(7,/Kembali/);
+  assert.match(screen.text,/RAM: 32 GB/);
+  await pick(7,/RAM: 32 GB/);
+  await pick(7,/4 GB RAM/);
+  await pick(7,/Rp125\.000/);
+  await pick(7,/Debian 12/);
+  assert.match(screen.text,/Pembelian belum dibuka/);
+  assert(!buttons().some(b => /^Lanjut beli$/.test(b.text)));
+  assert.equal(state.invoices,undefined);
+
+  selling=true;
+  await click(7,'ec:tiers');
+  await pick(7,/Rp125\.000/);
+  await pick(7,/Ubuntu · 2 versi/);
+  assert(buttons().some(b => /Ubuntu 22.04/.test(b.text)));
+  await pick(7,/Ubuntu 24.04/);
+  assert(buttons().some(b => /^Lanjut beli$/.test(b.text)));
+  await pick(7,/Lanjut beli/);
+  await enter(7,'pelanggan');
+  assert.match(screen.text,/Rp125\.000 \+ biaya QRIS/);
+  assert.match(screen.text,/Ubuntu 24.04/);
+  await pick(7,/Kembali/);
+  assert.match(screen.text,/Masukkan hostname/);
+  const [selection] = (await commerce.catalog('SUBSLOW',30)).items;
+  const order = await commerce.invoice(7,randomUUID(),selection,'pelanggan');
+  assert.equal(order.order.state,'pending');
+  assert.equal(state.creates.length,0);
+
+  await click(5,'ec:staffcat:vps:' + id);
+  assert.match(screen.text,/Rp0 di bot/);
+  await pick(5,/g3.small/);
+  await pick(5,/Debian 12/);
+  await enter(5,'admin-vps');
+  assert.match(screen.text,/Rp0 di bot/);
+  assert.match(screen.text,/64 GB disk/);
+  await pick(5,/Konfirmasi/);
+  assert.equal(state.invoices,1);
+  assert.equal(state.creates.length,1);
+  assert.equal(state.creates[0].template_id,'debian');
+
+  state.firewalls=[];
+  const check=await commerce.inspectCatalog(5);
+  assert.equal(check.items.length,0);
+  assert.equal(check.status[0].missingFirewall,true);
+  assert.equal(check.status[0].invalidNetwork,1);
+  await assert.rejects(commerce.inspectCatalog(7),/Akses khusus/);
+});
+
+test('text input and callbacks update one Cloud panel, with replacement only for a media transition', async () => {
+  const panel = createPanel(() => 100);
+  const calls = [];
+  const tg = {
+    editMessageText: async (...args) => calls.push(['edit text', ...args]),
+    editMessageMedia: async (...args) => calls.push(['edit media', ...args]),
+    deleteMessage: async (...args) => calls.push(['delete', ...args]),
+  };
+  const ctx = { from:{ id:7 }, chat:{ id:7, type:'private' }, telegram:tg,
+    callbackQuery:{ message:{ message_id:16, text:'Cloud Store' } },
+    reply: async text => { calls.push(['send text', text]); return {message_id:17}; } };
+  await panel.text(ctx,'Pilih RAM',{});
+  await panel.text({ ...ctx, callbackQuery:undefined },'Pilih OS',{});
+  await panel.photo(ctx,{source:Buffer.from('fixture')},{caption:'QRIS'});
+  await panel.text(ctx,'Pesanan dibayar',{});
+  await panel.text({ ...ctx, callbackQuery:{message:{message_id:88, has_protected_content:true, text:'Akses'} } },'Info VPS',{});
+  assert.deepEqual(calls.map(c => [c[0],c[2]]), [
+    ['edit text',16],['edit text',16],['edit media',16],['send text',undefined],['delete',16],['edit text',17],
+  ]);
+  tg.editMessageText = async () => { throw new Error('Telegram timeout'); };
+  await panel.text(ctx,'Coba lagi',{});
+  assert.equal(calls.length,6);
 });
 
 sqliteTest('live local HTTP: inventory fail closed; encrypted credential and account boundaries; DNS writes audited', async t => {
@@ -368,6 +502,7 @@ sqliteTest('recheck after payment protects funds; refund is unique; approved rep
   const claim = commerce.claim(7, vps, 'test reason for replacement');
   assert.throws(() => commerce.claim(7, vps, 'a second open claim'));
   await assert.rejects(commerce.replace(5, claim), /belum disetujui/);
+  state.instances[0].status = 'STOPPED';
   await commerce.review(5, claim, true);
   assert.equal((await commerce.replace(5, claim)).state, 'completed');
   assert.equal(commerce.warranty(vps).remaining, 0);
@@ -382,6 +517,115 @@ test('pricing floor, tier differences, explicitly enabled promo and DNS validati
   assert.throws(() => recordInput('cloudflare', 'example.test', { name: '@', type: 'AAAA', content: '192.0.2.1', ttl: 60 }));
   assert.throws(() => recordInput('civo', 'example.test', { name: '@', type: 'AAAA', content: '2001:db8::1', ttl: 60 }));
   assert.match(await propagation('example.test', 'MX', 'mail.test', false, { resolve: async () => [{ exchange: 'mail.test', priority: 5 }] }, 10), /belum terlihat/);
+});
+
+sqliteTest('entry promo is an explicit 30-day offer for detected 1 GB / 1 core only, preserving higher tiers and cost protection', async t => {
+  const { commerce, state, add } = await fixture(t);
+  const accountId = await add(0,'civo');
+  state.sizes = [
+    { name:'g3.xsmall', selectable:true, cpu_cores:1, ram_mb:1024, disk_gb:25 },
+    { name:'g3.small', selectable:true, cpu_cores:2, ram_mb:2048, disk_gb:50 },
+  ];
+  const choice = { accountId, region:'TEST1', size:'g3.xsmall', cpu:1, ram:1024, network:'net-a', firewall:'fw-a' };
+  assert.equal((await commerce.catalog('SUBSLOW',30)).items.length,0, 'discovery alone does not publish a promo');
+  const promo = await commerce.priceDraft(5,choice,85000,undefined,'entry');
+  assert.deepEqual(promo.amounts,{ SUBSLOW:5000, MEDIUM:6250, ULTRA:8000 });
+  await assert.rejects(commerce.priceDraft(5,{ ...choice, cpu:2 },85000,undefined,'entry'),/1 GB RAM/);
+  await assert.rejects(commerce.savePriceDraft(7,promo),/Akses khusus/);
+  await commerce.savePriceDraft(5,promo);
+  const value = await commerce.priceDraft(5,{ ...choice, size:'g3.small', cpu:2, ram:2048 },100000,undefined,'value');
+  assert.deepEqual(value.amounts,{ SUBSLOW:105000, MEDIUM:131250, ULTRA:168000 });
+  await commerce.savePriceDraft(5,value);
+  const [entry, larger] = (await commerce.catalog('SUBSLOW',30)).items;
+  assert.equal(entry.entryPromo,true);
+  assert.equal(entry.amount,5000);
+  assert.equal(larger.amount,105000);
+  assert.equal(larger.entryPromo,false);
+  assert.equal((await commerce.catalog('MEDIUM',30)).items[0].amount,6250);
+  assert.equal((await commerce.catalog('ULTRA',30)).items[0].amount,8000);
+  assert((await commerce.catalog('SUBSLOW',60)).items[0].amount >= 170000);
+  const sale = await commerce.invoice(7,randomUUID(),entry,'fixture-promo');
+  assert.equal(sale.order.state,'pending');
+  assert.equal(sale.order.amount,5000);
+});
+
+sqliteTest('automatic warranty needs two Civo failure readings and refuses replacements for active, stopped, unknown or recovered VPS', async t => {
+  const { commerce, state, store, advance, add } = await fixture(t);
+  const account = await add(0,'civo');
+  commerce.setRule(5,account,'TEST1','g3.small',rule);
+  async function prepared(tier, hostname) {
+    const [sku] = (await commerce.catalog(tier,30)).items;
+    const id = randomUUID();
+    await commerce.invoice(7,id,sku,hostname);
+    state.status = 'paid';
+    await commerce.sync(id,7);
+    assert.equal((await commerce.provision(7,id)).state,'active');
+    return { id, vm:state.instances.at(-1) };
+  }
+  const original = await prepared('SUBSLOW','warranty-auto');
+  original.vm.status='ACTIVE';
+  const claim = commerce.claim(7,original.id,'Server inaccessible, please check the provider', { automatic:true });
+  await assert.rejects(commerce.checkWarranty(8,claim),/Akses khusus/);
+  await assert.rejects(commerce.review(7,claim,true),/Akses khusus/);
+  assert.equal((await commerce.checkWarranty(7,claim)).verdict,'running');
+  assert.equal((await commerce.warranty(original.id)).remaining,1);
+  await assert.rejects(commerce.review(5,claim,true),/belum mengonfirmasi/);
+  original.vm.status='STOPPED';
+  advance(31_000);
+  assert.equal((await commerce.checkWarranty(7,claim)).verdict,'stopped');
+  advance(121_000);
+  await commerce.pollWarranty();
+  assert.equal(state.creates.length,1);
+  state.detailsUnavailable=true;
+  assert.equal((await commerce.checkWarranty(7,claim)).verdict,'unknown');
+  assert.equal(state.creates.length,1);
+
+  state.detailsUnavailable=false;
+  original.vm.status='ERROR';
+  advance(31_000);
+  assert.equal((await commerce.checkWarranty(7,claim)).verdict,'fault');
+  advance(119_999);
+  await commerce.pollWarranty();
+  assert.equal(state.creates.length,1);
+  state.detailStatuses=['ERROR','ACTIVE'];
+  advance(1);
+  await commerce.pollWarranty();
+  assert.equal(state.creates.length,1, 'it recovered during the final preflight');
+  assert.equal(commerce.warranty(original.id).claims[0].state,'pending');
+  assert.equal(commerce.warranty(original.id).claims[0].verdict,'running');
+
+  advance(31_000);
+  await commerce.checkWarranty(7,claim);
+  advance(120_000);
+  await Promise.all([commerce.pollWarranty(),commerce.pollWarranty()]);
+  assert.equal(state.creates.length,2,'one replacement despite concurrent workers');
+  assert.equal(commerce.warranty(original.id).claims[0].state,'completed');
+  assert.equal(commerce.warranty(original.id).remaining,0);
+  assert(state.instances.includes(original.vm), 'the original VPS remains on the provider');
+  assert.equal(store.get('SELECT previous_id FROM replacements WHERE claim_id=?',claim).previous_id,original.vm.id);
+  assert.throws(() => commerce.claim(7,original.id,'No remaining entitlement'),/tidak memenuhi syarat/);
+
+  const medium = await prepared('MEDIUM','warranty-medium');
+  const ultra = await prepared('ULTRA','warranty-ultra');
+  assert.equal(commerce.warranty(medium.id).remaining,2);
+  assert.equal(commerce.warranty(ultra.id).remaining,3);
+  medium.vm.status = 'ERROR';
+  const uncertain = commerce.claim(7,medium.id,'Provider reports a prolonged failure',{ automatic:true });
+  await commerce.checkWarranty(7,uncertain);
+  advance(120_000);
+  state.uncertain=true;
+  await commerce.pollWarranty();
+  const afterCreate = state.creates.length;
+  assert.equal(commerce.warranty(medium.id).claims[0].state,'uncertain');
+  assert.equal(commerce.warranty(medium.id).remaining,2);
+  advance(120_000);
+  await commerce.pollWarranty();
+  assert.equal(state.creates.length,afterCreate,'do not retry a create with an unknown outcome');
+  assert.equal(await commerce.reconcileReplacement(5,uncertain),true);
+  assert.equal(commerce.warranty(medium.id).remaining,1);
+  advance(8 * 86_400_000);
+  assert.throws(() => commerce.claim(7,medium.id,'Warranty window has passed'),/tidak memenuhi syarat/);
+  assert(commerce.claim(7,ultra.id,'Still eligible within thirty days'));
 });
 
 test('receipt PNG uses explicit payment amount and has Telegram-compatible dimensions', () => {
@@ -520,7 +764,7 @@ sqliteTest('new tables migrate a prior V2 database without changing existing ord
   store.run('INSERT INTO payments(order_id,reference,payable) VALUES (?,?,?)', 'o', 'old-payment', 5013);
   store.close();
   const old = new DatabaseSync(file);
-  old.exec('DROP TABLE cloud_settings; DROP TABLE rdp_setups; DROP TABLE support_messages; DROP TABLE support_tickets; DROP TABLE cloud_announcements; DROP TABLE service_aliases; DROP TABLE cloud_preferences; DROP TABLE instance_watch; DROP TABLE care_outbox; DROP TABLE order_notices; DROP TABLE catalog_favorites; PRAGMA user_version=3;');
+  old.exec('DROP TABLE warranty_checks; DROP TABLE cloud_access_sends; DROP TABLE cloud_settings; DROP TABLE rdp_setups; DROP TABLE support_messages; DROP TABLE support_tickets; DROP TABLE cloud_announcements; DROP TABLE service_aliases; DROP TABLE cloud_preferences; DROP TABLE instance_watch; DROP TABLE care_outbox; DROP TABLE order_notices; DROP TABLE catalog_favorites; PRAGMA user_version=3;');
   old.close();
   const migrated = openStorage(file);
   assert.equal(migrated.get('SELECT state FROM orders WHERE id=?', 'o').state, 'paid');
@@ -766,6 +1010,9 @@ sqliteTest('VPS readiness requires the live linked instance and public IP, honor
   assert.equal(messages.length, 1);
   assert.equal(messages[0][0], 7);
   assert.match(messages[0][1], /VPS aktif/);
+  assert.match(messages[0][1], /192\.0\.2\.44[\s\S]*Pengguna SSH: civo[\s\S]*Password awal: fixture-password/);
+  assert.equal(messages[0][2].protect_content,true);
+  assert.equal(commerce.delivery(7,id),null);
   await care.poll(telegram);
   assert.equal(messages.length, 1);
   assert.throws(() => care.setAlias(8, id, 'Forbidden'), /tidak ditemukan/);
@@ -787,6 +1034,37 @@ sqliteTest('VPS readiness requires the live linked instance and public IP, honor
   care.togglePreference(7, 'expiry');
   await experience.drain(telegram);
   assert.equal(messages.length, 2);
+});
+
+sqliteTest('unacknowledged Telegram access send does not repeat without an explicit buyer retry', async t => {
+  const { commerce, add, state } = await fixture(t);
+  const account = await add(0, 'civo');
+  commerce.setRule(5,account,'TEST1','g3.small',rule);
+  const [offer] = (await commerce.catalog('SUBSLOW',30)).items;
+  const id = randomUUID();
+  await commerce.invoice(7,id,offer,'delivery-demo');
+  state.status = 'paid';
+  await commerce.sync(id,7);
+  await commerce.provision(7,id);
+  let sends = 0;
+  const telegram = { sendMessage: async (customer, text, opts) => {
+    assert.equal(customer,7);
+    assert(opts.protect_content);
+    assert.match(text,/Password awal: fixture-password/);
+    if (++sends === 1) throw new Error('Telegram broke the connection');
+  } };
+  await assert.rejects(commerce.sendAccess(telegram,8,id),/tidak ditemukan/);
+  assert.equal(await commerce.sendAccess(telegram,7,id),'waiting');
+  assert.equal(sends,0);
+  state.instances[0].status = 'ACTIVE';
+  const attempts = await Promise.all([commerce.sendAccess(telegram,7,id),commerce.sendAccess(telegram,7,id)]);
+  assert(attempts.includes('uncertain'));
+  assert.equal(sends,1);
+  assert.equal(await commerce.sendAccess(telegram,7,id),'uncertain');
+  assert.equal(await commerce.sendAccess(telegram,7,id,{retry:true}),'sent');
+  assert.equal(await commerce.sendAccess(telegram,7,id,{retry:true}),'already');
+  assert.equal(sends,2);
+  assert.equal(commerce.delivery(7,id),null);
 });
 
 sqliteTest('Telegram API wizard deletes token before validation and rechecks admin on confirmation', async t => {

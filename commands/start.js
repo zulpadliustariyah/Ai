@@ -76,7 +76,7 @@ async function sendMainMenu(ctx, edit = false, theme = 0) {
     const staff = [button('🛡️ Panel Admin', 'adm_dashboard')];
     if (isOwner) staff.push(button('👑 Panel Owner', 'own_dashboard'));
     rows.push(staff);
-    if (ctx.chat?.type === 'private') rows.push([button('🔥 Buat VPS Linode', 'lv:open', primary)]);
+    if (ctx.chat?.type === 'private') rows.push([button('🖥 Buat VPS Civo', 'ec:staffcat:vps', primary), button('🔥 Buat VPS Linode', 'lv:open')]);
   } else if (isReseller) {
     rows.push([button('💼 Panel Reseller', 'res_dashboard')]);
   }

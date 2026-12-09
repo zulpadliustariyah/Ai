@@ -106,7 +106,7 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
   async function inventory(id, region, fresh = false) {
     const row = get(0, id);
     if (!row?.enabled) return [{ state: 'TEMPORARILY DISABLED', region }];
-    if (row.provider !== 'civo' || row.health === 'invalid') return [{ state: 'PROVIDER ERROR', region }];
+    if (row.provider !== 'civo' || row.health === 'invalid') return [{ state: 'PROVIDER ERROR', region, reason: 'INVALID_TOKEN' }];
     const key = region || '*';
     const hit = cache.get(id)?.get(key);
     if (!fresh && hit?.expires > now()) return hit.promise;
@@ -117,14 +117,14 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
       try {
         const { api, sealed } = access(0, id, { management: true });
         const regions = (await api.regions()).filter(r => !region || r.code === region);
-        if (region && !regions.length) return [{ state: 'OUT OF STOCK', region }];
+        if (!regions.length) return [{ state: 'OUT OF STOCK', region, reason: 'NO_COMPUTE_REGION' }];
         const results = [];
         for (const item of regions) {
           try { results.push(await api.inventory(item.code, item)); }
           catch (err) {
             audit(0, 'inventory.region', id, code(err));
             if (err?.status === 401) throw err;
-            results.push({ state: 'PROVIDER ERROR', region: item.code });
+            results.push({ state: 'PROVIDER ERROR', region: item.code, reason: code(err) });
           }
         }
         if (envelope(id) !== sealed || !get(0, id)?.enabled) return [{ state: 'TEMPORARILY DISABLED', region }];
@@ -133,7 +133,7 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
         audit(0, 'inventory.read', id, code(err));
         if (err?.status === 401) store.run('UPDATE cloud_accounts SET health=\'invalid\' WHERE id=? AND EXISTS (SELECT 1 FROM encrypted_api_credentials WHERE account_id=? AND envelope=?)',
           id, id, startingEnvelope);
-        return [{ state: 'PROVIDER ERROR', region }];
+        return [{ state: 'PROVIDER ERROR', region, reason: code(err) }];
       }
     })();
     regional.set(key, { expires: now() + 60_000, promise });

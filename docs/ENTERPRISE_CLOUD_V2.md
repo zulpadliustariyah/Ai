@@ -25,7 +25,7 @@ V2 merutekan callback `ec:` ke `commands/cloud.js`, lalu ke layanan akun, DNS, a
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:22fae7218db3dc675f767ccd43c66323f88c0367d5ea3d95f44f364584d49d21 -->
+<!-- coderabbit-ai-generated-section:v1:31af3550e675eeea75ba4a47f1c47a3618b990651593d18c216c4afb33953fb8 -->
 
 1. Gunakan **Node.js 24** di Pterodactyl. Jalankan bot seperti biasa dan masuk dengan akun Telegram yang sudah berperan **Admin** atau **Owner**. Untuk instalasi bot yang benar-benar baru, token Telegram dan Owner pertama tetap dibutuhkan agar bot bisa mulai dan mengenali siapa yang berwenang.
 2. Di chat pribadi bot, buka **Panel Admin → Settings → API, Token & Cloud**. Untuk instalasi cloud baru, bot menyiapkan kunci enkripsi secara otomatis. Tidak perlu menjalankan perintah OpenSSL, mengisi kunci, atau mengedit `settings.js` untuk menambahkan akun cloud.
@@ -47,13 +47,43 @@ Setelah transaksi uji resmi berhasil, Admin atau Owner dapat mengaktifkan penjua
 
 ## Menyiapkan penjualan Civo
 
-- Tambahkan akun Civo dan baca **Inventaris**. Pilih ID network/firewall per region. Review isolasi antarpelanggan dan izin akses SSH sebelum membuka katalog publik.
-- Isi **Harga VPS** per akun, region dan ukuran. `monthlyUsd` adalah biaya paket bulanan yang sudah memasukkan biaya publik IPv4 dan bandwidth yang berlaku. Isi `fx`, margin, biaya operasional per 30 hari, penyesuaian region dan minimum rupiah. `promo: 0` menonaktifkan promo. Promo positif dapat menurunkan harga di bawah modal; harga tetap dibatasi minimum produk Rp5.000. Tier menaikkan harga secara default; `multiplier` mengatur pengali per paket bila diisi.
+1. Buka **Panel Admin → Settings → API, Token & Cloud → Atur Harga VPS → Pilih paket VPS**. Pilih akun, region, spesifikasi, dan jaringan yang punya firewall Civo. Pilihan tunggal otomatis dipakai dan muncul di ringkasan.
+2. Ketik modal total 30 hari dan harga dasar SUBSLOW dalam rupiah, misalnya `100000 125000`. Masukkan biaya IP, bandwidth, dan biaya operasional dalam modal. Bot menampilkan harga masing-masing tier sebelum penyimpanan dan tetap mempertahankan aturan margin atau promo lama jika ada.
+3. Buka **Cek Katalog** untuk memeriksa stok, aturan harga, jaringan/firewall, izin token, dan status QRIS. Pelanggan langsung melihat paket, harga, core, RAM, disk, dan region dari menu **VPS Cloud**. Filter **Pilih RAM** diisi dari spesifikasi yang ditemukan di Civo; ukuran yang belum dipasangi harga bisa dilihat, tetapi belum bisa dibeli. Pilih paket, keluarga OS, dan versi yang tersedia di akun Civo. Harga bisa dilihat saat penjualan dijeda; invoice hanya dibuat jika penjualan aktif dan kapasitas serta harga masih cocok.
+4. Untuk pembuatan admin, pilih **Buat VPS Civo** dari menu utama, lalu pilih spesifikasi dan OS, masukkan hostname, dan konfirmasi. Biaya di bot Rp0; provider tetap dapat menagih penggunaan.
+5. Gunakan **Pengaturan lanjutan (JSON)** untuk harga berbasis USD/kurs, margin, SSH key, promo, atau image dan biaya tambahan RDP. Untuk server dengan data akun produksi, cek isolasi jaringan dan akses firewall sebelum membuka katalog publik.
+
 - Uji pembayaran melalui gateway sebelum membuka penjualan publik. Bot mencocokkan referensi invoice, status terautentikasi, dan nominal bayar. Respons yang tidak cocok masuk `payment_review` dan tidak memicu provisioning.
 - Pelanggan melihat konfigurasi dan harga, membayar QRIS, lalu menekan konfirmasi provisioning. Penjualan memakai akun, region, image, ukuran dan network yang sama seperti penawaran akhir. Bot membaca ulang kapasitas sebelum memanggil Civo.
 - Bila stok berubah sebelum pembuatan, pelanggan dapat menyetujui konfigurasi lain dengan harga yang sama. Refund yang diproses melalui penyedia pembayaran dapat dicatat di Telegram dengan referensi unik. Pencatatan ini tidak memindahkan dana.
 - Jika create tidak pasti, jangan kirim create kedua. Setelah dua menit, admin bisa menjalankan **Rekonsiliasi Civo**; sistem mencari pasangan hostname dan tag unik pada akun/region yang sama. Jika tidak ada kecocokan tunggal, lock tetap aktif. Cocokkan status di Civo sebelum penanganan manual.
 - Masa layanan ditampilkan dari tanggal pembayaran. Penghentian, perpanjangan penagihan dan penutupan otomatis pada akhir durasi masih perlu kebijakan operasional. Replacement mencatat ID lama dan baru serta mempertahankan VPS lama.
+
+### Harga hemat dan promo Rp5.000
+
+Setelah memilih spesifikasi di **Atur Harga VPS**, pilih **Harga hemat (+5%)** untuk menghitung harga dasar dari modal total 30 hari. Bot menambahkan 5%, membulatkan ke atas per Rp1.000, lalu menerapkan tier. Cara ini mengganti pengaturan harga, margin, atau promo paket yang diedit. Modal tetap berasal dari biaya akun Civo, termasuk IP, kurs, dan biaya lain; bot tidak menebaknya.
+
+Untuk VPS **1 GB RAM / 1 core**, pilih **Promo 1 GB · Rp5.000**. Setelah admin memasukkan modal, bot menampilkan harga 30 hari (SUBSLOW Rp5.000, MEDIUM Rp6.250, ULTRA Rp8.000) dan selisih modal sebelum meminta konfirmasi. Durasi 60/90 hari tetap mengikuti perhitungan reguler. Harga di katalog belum termasuk biaya QRIS. Pembeli memilih region, RAM, OS, dan versinya dari ketersediaan Civo.
+
+### Klaim garansi VPS
+
+| Tier | Masa garansi | Maksimal penggantian |
+| --- | --- | --- |
+| SUBSLOW | 1 hari | 1 kali |
+| MEDIUM | 7 hari | 2 kali |
+| ULTRA | 30 hari | 3 kali |
+
+Pelanggan membuka **Layanan Saya → Garansi & klaim → Ajukan klaim**, memasukkan alasan, lalu mengonfirmasi. Bot memeriksa instance milik pesanan pada akun dan region Civo yang tercatat. Untuk penggantian otomatis, Civo harus melaporkan `ERROR` atau `FAILED` dua kali dengan jeda minimal dua menit. Bot memeriksa lagi sebelum mengirim permintaan pengganti.
+
+VPS aktif, VPS sekadar berhenti, status transisi, dan status Civo yang tidak dapat dipastikan tidak memicu penggantian otomatis. Gunakan tombol **Cek ulang status Civo** jika kondisi berubah. Admin dapat meninjau VPS berhenti sebelum menyetujui penggantian manual. Penggantian yang hasilnya belum pasti perlu direkonsiliasi; bot tidak mengulang permintaan pembuatan secara otomatis. VPS lama dipertahankan dan kuota garansi baru berkurang setelah pengganti tercatat.
+
+### Akses pembeli dan navigasi
+
+Setelah pembayaran terverifikasi, pelanggan memilih **Konfirmasi provisioning**. Untuk VPS biasa yang tidak dikonfigurasi memakai SSH key, Civo membuat password awal acak. Bot menunggu instance yang sama berstatus aktif dan memiliki IP publik, lalu mengirim IP, OS, username SSH, dan password melalui satu pesan pribadi yang dilindungi dari penerusan. Jika notifikasi **VPS siap** dimatikan, gunakan **Layanan Saya → Kelola VPS → Lihat akses VPS**.
+
+Password awal disimpan terenkripsi hingga pengiriman berhasil. Jika hasil pengiriman dari Telegram tidak pasti, periksa chat dahulu dan gunakan **Kirim ulang akses** secara manual. Bot tidak mengulangi pengiriman yang belum bisa dipastikan secara otomatis. Paket lama yang memakai SSH key tetap menggunakan kunci yang dikonfigurasi.
+
+Menu Cloud memakai satu panel aktif, termasuk pilihan RAM, versi OS, dan QRIS. Tombol **Kembali** mengembalikan pengguna ke pilihan sebelumnya. Struk dan akses VPS tetap dikirim sebagai pesan terpisah.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

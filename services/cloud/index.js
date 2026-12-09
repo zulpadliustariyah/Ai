@@ -64,6 +64,7 @@ function system({ initialize = false } = {}) {
 let polling = false;
 let carePolling = false;
 let rdpPolling = false;
+let warrantyPolling = false;
 async function poll(telegram) {
   const cloud = system();
   if (!cloud) return;
@@ -75,6 +76,10 @@ async function poll(telegram) {
   if (!carePolling) {
     carePolling = true;
     void cloud.care.poll(telegram).catch(() => {}).finally(() => { carePolling = false; });
+  }
+  if (!warrantyPolling) {
+    warrantyPolling = true;
+    void cloud.commerce.pollWarranty().catch(() => {}).finally(() => { warrantyPolling = false; });
   }
   if (polling) return;
   polling = true;
