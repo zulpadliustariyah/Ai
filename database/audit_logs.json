@@ -1,0 +1,93 @@
+[
+  {
+    "type": "nodesale_toggle",
+    "telegramId": 111111,
+    "username": "tester",
+    "detail": "Node 1 -> sale",
+    "timestamp": "2026-08-11T03:29:36.075Z"
+  },
+  {
+    "type": "theme_install",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Install theme on 104.207.92.181:/var/www/pterodactyl",
+    "timestamp": "2026-08-14T10:28:08.963Z"
+  },
+  {
+    "type": "mysql_install",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Install MySQL on 104.207.92.181",
+    "timestamp": "2026-08-14T11:11:42.769Z"
+  },
+  {
+    "type": "nodesale_toggle",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Node 1 -> free",
+    "timestamp": "2026-08-14T11:41:01.108Z"
+  },
+  {
+    "type": "create_server",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Server 3 created",
+    "timestamp": "2026-08-14T11:42:17.342Z"
+  },
+  {
+    "type": "delete_server",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Deleted server 3",
+    "timestamp": "2026-08-14T11:44:31.749Z"
+  },
+  {
+    "type": "sync_eggs",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Read 16 eggs directly from panel",
+    "timestamp": "2026-08-14T11:45:40.705Z"
+  },
+  {
+    "type": "theme_install",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Install theme on 192.168.100.1:/var/www/pterodactyl",
+    "timestamp": "2026-08-14T15:45:32.528Z"
+  },
+  {
+    "type": "theme_install",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Install theme on 104.207.92.181:/var/www/pterodactyl",
+    "timestamp": "2026-08-14T15:47:15.333Z"
+  },
+  {
+    "type": "theme_uninstall",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Uninstall theme on 104.207.92.181:/var/www/pterodactyl",
+    "timestamp": "2026-08-14T15:49:14.064Z"
+  },
+  {
+    "type": "theme_install",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Install theme on 104.207.92.181:/var/www/pterodactyl",
+    "timestamp": "2026-08-14T15:51:07.076Z"
+  },
+  {
+    "type": "theme_install",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Install theme on 104.207.92.181:/var/www/pterodactyl",
+    "timestamp": "2026-08-14T16:54:06.466Z"
+  },
+  {
+    "type": "node_create",
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "detail": "Created node 2 (SG OPTIMAL) @ node2.zeetasi.indevs.in, auto-install SSH 104.207.92.46",
+    "timestamp": "2026-08-21T09:19:42.603Z"
+  }
+]

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" role="img" aria-label="APXID Cloud Control">
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#111b2e"/><stop offset=".56" stop-color="#0b1221"/><stop offset="1" stop-color="#171b2a"/>
+    </linearGradient>
+    <radialGradient id="heat">
+      <stop stop-color="#f99136" stop-opacity=".23"/><stop offset="1" stop-color="#f99136" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hot" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffdd83"/><stop offset=".48" stop-color="#ffa44e"/><stop offset="1" stop-color="#f66444"/>
+    </linearGradient>
+    <linearGradient id="side" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop stop-color="#202b41"/><stop offset="1" stop-color="#111a2a"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#92a5c7" stroke-opacity=".09"/>
+    </pattern>
+    <g id="server">
+      <path d="M0 26 152 60l142-41-145-34Z" fill="#26334a" stroke="#526481" stroke-width="2"/>
+      <path d="M0 26v44l152 34V60Z" fill="url(#side)" stroke="#526481" stroke-width="2"/>
+      <path d="M152 60v44l142-41V19Z" fill="#35415a" stroke="#6b6f86" stroke-width="2"/>
+      <path d="m22 55 49 11m-49-3 49 11" stroke="#617593" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="123" cy="75" r="4.5" fill="#ffc16b"/><circle cx="108" cy="72" r="3" fill="#8efbd0"/>
+      <path d="m181 75 88-25m-88 34 88-25" stroke="#818da5" stroke-opacity=".64" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="1200" height="600" fill="url(#bg)"/>
+  <rect width="1200" height="600" fill="url(#grid)"/>
+  <ellipse cx="904" cy="280" rx="390" ry="350" fill="url(#heat)"/>
+  <rect x="31" y="31" width="1138" height="538" rx="25" fill="none" stroke="#384459" stroke-width="2"/>
+  <path d="M55 31h105m985 538h-105" stroke="#ffac5d" stroke-width="3" stroke-linecap="round"/>
+  <g font-family="DejaVu Sans, sans-serif">
+    <rect x="83" y="91" width="235" height="40" rx="20" fill="#332633" stroke="#684138"/>
+    <circle cx="106" cy="111" r="5" fill="#ffac5d"/>
+    <text x="120" y="117" fill="#ffe2b9" font-size="15" font-weight="bold" letter-spacing="2.7">CLOUD CONTROL</text>
+    <text x="72" y="303" font-size="145" font-weight="bold" letter-spacing="-10" fill="#f5f7ff">APX<tspan fill="url(#hot)">ID</tspan></text>
+    <rect x="83" y="332" width="55" height="4" rx="2" fill="#ffac5d"/>
+    <text x="83" y="388" fill="#e1e8f5" font-size="29" font-weight="bold">Panel &amp; VPS dalam satu bot.</text>
+    <text x="83" y="437" fill="#a3b2c9" font-size="22">Kelola layanan langsung dari Telegram.</text>
+    <text x="83" y="519" fill="#a4b0c5" font-family="DejaVu Sans Mono, monospace" font-size="16" letter-spacing="2">PTERODACTYL  /  LINODE</text>
+  </g>
+  <g fill="none" stroke="#d49870">
+    <circle cx="897" cy="281" r="195" stroke-opacity=".26" stroke-dasharray="4 9"/>
+    <circle cx="897" cy="281" r="156" stroke-opacity=".21"/>
+    <path d="M697 455h103l54-28m205-265h45l27-29M675 166h44l26 22" stroke-opacity=".48"/>
+    <circle cx="697" cy="455" r="4" fill="#ffac5d"/><circle cx="1131" cy="133" r="4" fill="#ffac5d"/><circle cx="675" cy="166" r="4" fill="#ffac5d"/>
+  </g>
+  <g transform="translate(750 335)">
+    <use href="#server"/>
+    <use href="#server" y="-53"/>
+    <use href="#server" y="-106"/>
+  </g>
+  <path d="M899 106c18 34 4 55 18 73 12-8 16-21 15-33 25 27 39 49 36 73-3 34-28 59-68 59-38 0-65-24-65-60 0-27 17-49 39-69-2 18 2 33 11 39 17-23 11-48 14-82Z" fill="url(#hot)" stroke="#ffd38a" stroke-width="2"/>
+  <path d="M900 206c6 11 5 19 12 26 5-4 7-8 8-14 12 12 18 24 15 36-4 16-17 24-33 24-19 0-34-12-34-28 0-13 9-24 20-32 0 8 3 12 6 14 4-7 6-16 6-26Z" fill="#fff4d7"/>
+  <path d="m1038 118 5-12 5 12 12 5-12 5-5 12-5-12-12-5Zm-258 53 4-9 4 9 9 4-9 4-4 9-4-9-9-4Z" fill="#ffc16b"/>
+</svg>

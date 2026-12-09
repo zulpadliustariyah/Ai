@@ -1,0 +1,24 @@
+{
+  "name": "apexid-panel-bot",
+  "version": "1.0.0",
+  "description": "Telegram Panel Bot Enterprise - Pterodactyl Panel Manager",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node index.js",
+    "test": "node --test test/uc-pure.test.js test/uc-ssh.test.js test/uc-wings.test.js test/uc-panel.test.js test/uc-handlers.test.js test/linode.test.js test/menu.test.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.7",
+    "dotenv": "^16.4.5",
+    "node-cron": "^3.0.3",
+    "node-ssh": "^13.2.0",
+    "qrcode": "^1.5.4",
+    "telegraf": "^4.16.3",
+    "winston": "^3.14.2",
+    "winston-daily-rotate-file": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

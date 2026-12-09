@@ -1,0 +1,30 @@
+[
+  {
+    "telegramId": 7338916279,
+    "username": "zeetasi",
+    "firstName": "Zeetasi",
+    "role": "user",
+    "joinedAt": "2026-08-14T10:25:49.696Z",
+    "claimCount": 1,
+    "referralCode": "REF7338916279",
+    "referredBy": null,
+    "referralPoints": 0,
+    "shareCount": 0,
+    "balance": 0,
+    "lastActive": "2026-08-21T11:34:26.856Z"
+  },
+  {
+    "telegramId": 7362655043,
+    "username": "Niskuwewe",
+    "firstName": "Nisku",
+    "role": "user",
+    "joinedAt": "2026-08-14T15:31:59.038Z",
+    "claimCount": 0,
+    "referralCode": "REF7362655043",
+    "referredBy": null,
+    "referralPoints": 0,
+    "shareCount": 0,
+    "balance": 0,
+    "lastActive": "2026-08-14T15:32:01.516Z"
+  }
+]
