@@ -13,6 +13,7 @@ const startCmd = require('./commands/start');
 const linodeCmd = require('./commands/linode');
 const ucCmd = require('./commands/ucinstaller');
 const adminCmd = require('./commands/admin');
+const cloudCmd = require('./commands/cloud');
 const panelCmd = require('./commands/panel');
 const { rateLimit } = require('./middlewares/rateLimit');
 const { checkMaintenance, checkBlacklist } = require('./middlewares/auth');
@@ -26,6 +27,7 @@ if (!settings.botToken) {
 const bot = new Telegraf(settings.botToken);
 
 // ── Middleware ────────────────────────────────────────────────────────────────
+bot.use(cloudCmd.scrubToken);
 bot.use(rateLimit);
 bot.use(checkMaintenance);
 bot.use(checkBlacklist);
@@ -101,6 +103,7 @@ bot.command('listuserpanel', async (ctx) => {
 // ── Handlers ──────────────────────────────────────────────────────────────────
 bot.on('callback_query', ctx => handleCallback(ctx));
 bot.on('text', ctx => handleText(ctx));
+bot.on('photo', cloudCmd.photo);
 bot.on('my_chat_member', ctx => handleMyChatMember(ctx));
 
 // ── Error handler ─────────────────────────────────────────────────────────────

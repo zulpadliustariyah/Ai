@@ -13,10 +13,11 @@ const QRCode = require('qrcode');
 const logger = require('./logger');
 const settings = require('../settings');
 
-function client() {
+function client(strict = false) {
   return axios.create({
     baseURL: settings.payment.baseUrl,
     timeout: 30000,
+    ...(strict && { maxRedirects: 0 }),
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -78,22 +79,28 @@ function ensureConfigured() {
 
 // ── Buat QRIS ──────────────────────────────────────────────────────────────
 // Return: { orderId, amount, payableAmount, fee, expiresAt, qrisUrl, qrisPayload }
-async function createQris({ amount, orderId }) {
+async function createQris({ amount, orderId, strict = false }) {
   ensureConfigured();
   const body = { amount: Math.round(amount), order_id: orderId };
   let res;
   try {
-    res = await client().post('/create-qris', body);
+    res = await client(strict).post('/create-qris', body);
   } catch (err) {
+    if (strict) throw new Error('QRIS_CREATE_UNVERIFIED');
     handleError(err, 'createQris');
   }
   const json = res.data || {};
   if (!json.success || !json.data) {
+    if (strict) throw new Error('QRIS_CREATE_UNVERIFIED');
     const msg = json.error?.message || json.error?.code || json.message || 'Gagal membuat QRIS.';
     logger.error(`[ApexID] [createQris] ${msg}`);
     throw new Error(msg);
   }
   const d = json.data;
+  if (strict && (d.order_id !== orderId ||
+      ![d.amount, d.payable_amount].every(n => Number.isSafeInteger(n) || (typeof n === 'string' && /^\d+$/.test(n))))) {
+    throw new Error('QRIS_CREATE_UNVERIFIED');
+  }
   const baseAmount = Math.round(Number(d.amount ?? amount));
   const payable = Math.round(Number(d.payable_amount ?? baseAmount));
   return {
@@ -110,23 +117,25 @@ async function createQris({ amount, orderId }) {
 // ── Cek status by order_id ─────────────────────────────────────────────────
 // Return ternormalisasi: { paid, status, transaction, raw }
 // status = 'paid' bila lunas, selain itu status asli dari gateway (lowercase).
-async function checkStatus({ orderId } = {}) {
+async function checkStatus({ orderId, strict = false } = {}) {
   ensureConfigured();
   if (!orderId) throw new Error('order_id wajib diisi.');
   let res;
   try {
-    res = await client().post('/check-payment', { order_id: orderId });
+    res = await client(strict).post('/check-payment', { order_id: orderId });
   } catch (err) {
     // Invoice tidak ada di gateway (mis. data gateway di Vercel ter-reset):
     // jangan lempar error, biar bot menutupnya sendiri setelah expiresAt lewat.
     if (err.response?.data?.error?.code === 'INVOICE_NOT_FOUND') {
-      logger.warn(`[ApexID] [checkStatus] invoice ${orderId} tidak ditemukan di gateway`);
+      if (!strict) logger.warn(`[ApexID] [checkStatus] invoice ${orderId} tidak ditemukan di gateway`);
       return { paid: false, status: 'not_found', transaction: null, raw: err.response.data };
     }
+    if (strict) throw new Error('QRIS_STATUS_UNVERIFIED');
     handleError(err, 'checkStatus');
   }
   const json = res.data || {};
   if (!json.success) {
+    if (strict) throw new Error('QRIS_STATUS_UNVERIFIED');
     const msg = json.error?.message || json.error?.code || json.message || 'Gagal cek pembayaran.';
     throw new Error(msg);
   }

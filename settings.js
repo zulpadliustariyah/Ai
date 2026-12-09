@@ -54,6 +54,7 @@ const settings = {
   // ── Feature Flags ──────────────────────────────────────────────────────────
   maintenanceMode: false,
   autoBackup: process.env.AUTO_BACKUP === 'true',
+  autoBackupInterval: process.env.AUTO_BACKUP_CRON || '0 3 * * *',
   autoSecurity: process.env.AUTO_SECURITY === 'true',
   autoBlacklist: process.env.AUTO_BLACKLIST === 'true',
 

@@ -381,6 +381,7 @@ async function payWithBalance(ctx) {
 
   const payments = require('../services/payments');
   const res = await payments.payOrderWithBalance({
+    telegram: ctx.telegram,
     telegramId: userId, type: 'node_panel', amount: session.pendingPaymentAmount,
     description: session.pendingPaymentDesc || 'Panel',
     meta: { packageId: session.packageId || null, pkgOverride: session.pkgOverride || null, eggData: session.eggData, eggName: session.eggName, nodeId: session.nodeId, nodeName: session.nodeName },

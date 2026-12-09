@@ -118,7 +118,7 @@ async function exec(ssh, command) {
 // ── STEP 0: Precheck — WAJIB dipanggil sebelum user ditagih ────────────────
 // Tidak mengubah apapun di VPS (kecuali modprobe kvm module kalau perlu &
 // aman untuk dicoba), murni verifikasi. Selalu ssh.dispose() di akhir.
-async function checkCompatibility({ sshConfig, ramSize, cpuCores, diskSize, webPort, rdpPort }) {
+async function checkCompatibility({ sshConfig, ramSize, cpuCores, diskSize, webPort, rdpPort, privateConsole = false }) {
   const checks = [];
   let ssh;
   const fail = (msg) => ({ ok: false, checks, message: msg });
@@ -257,6 +257,14 @@ async function checkCompatibility({ sshConfig, ramSize, cpuCores, diskSize, webP
       }
       checks.push({ step: 'docker_installable', ok: true, output: 'Docker belum ada, akan diinstall otomatis' });
     } else {
+      if (privateConsole) {
+        const engine = await exec(ssh, `${sudo}docker version --format '{{.Server.Version}}'`);
+        const major = /^([0-9]+)\./.exec(engine.stdout.trim())?.[1];
+        if (engine.code !== 0 || Number(major || 0) < 28) {
+          checks.push({ step: 'docker_private_ports', ok: false });
+          return fail('Konsol privat membutuhkan Docker Engine 28 atau lebih baru. Perbarui Docker sebelum membayar.');
+        }
+      }
       checks.push({ step: 'docker_installable', ok: true, output: 'Docker sudah terpasang' });
     }
 
@@ -271,8 +279,9 @@ async function checkCompatibility({ sshConfig, ramSize, cpuCores, diskSize, webP
 
 // ── STEP 1: Instalasi sebenarnya — HANYA dipanggil setelah precheck lolos
 //     DAN pembayaran user berhasil. ────────────────────────────────────────
-async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores, diskSize, winUsername, winPassword, language, webPort, rdpPort }, onProgress) {
-  const log = async (msg) => { try { if (onProgress) await onProgress(msg); } catch (_) {} };
+async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores, diskSize, winUsername, winPassword, language,
+  webPort, rdpPort, privateConsole = false }, onProgress, { openSsh = connectSSH, wait = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+  const log = async (msg, stage) => { try { if (onProgress) await onProgress(msg, stage); } catch (_) {} };
   const steps = [];
   let ssh;
 
@@ -288,8 +297,8 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
   const storagePath = `/opt/dockur-windows/${name}`;
 
   try {
-    await log('🔌 Menghubungkan SSH ke VPS...');
-    ssh = await connectSSH(sshConfig);
+    await log('🔌 Menghubungkan SSH ke VPS...', 'connect');
+    ssh = await openSsh(sshConfig);
     steps.push({ step: 'connect', ok: true });
     await log('✅ Terhubung.');
 
@@ -300,6 +309,7 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
     // Safety re-check: /dev/kvm WAJIB masih ada persis sebelum eksekusi.
     // (precheck sudah lolos sebelumnya, tapi kondisi VPS bisa berubah kalau
     // ada jeda waktu cukup lama antara precheck & pembayaran selesai)
+    await log('Memeriksa ulang KVM.', 'virtual');
     const kvmCheck = await exec(ssh, 'test -e /dev/kvm && echo yes || echo no');
     if (kvmCheck.stdout.trim() !== 'yes') {
       steps.push({ step: 'kvm_recheck', ok: false });
@@ -316,7 +326,7 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
     steps.push({ step: 'name_conflict', ok: true });
 
     // 1) Docker
-    await log('🐳 Mengecek/menginstall Docker...');
+    await log('🐳 Mengecek/menginstall Docker...', 'docker');
     const dockerCheck = await exec(ssh, 'command -v docker || true');
     if (!dockerCheck.stdout.trim()) {
       const dockerInstall = await exec(ssh, `curl -fsSL https://get.docker.com/ | CHANNEL=stable ${sudo}bash`);
@@ -333,9 +343,17 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
     }
     steps.push({ step: 'docker', ok: true });
     await log('✅ Docker aktif.');
+    if (privateConsole) {
+      const versionCheck = await exec(ssh, `${sudo}docker version --format '{{.Server.Version}}'`);
+      const major = /^([0-9]+)\./.exec(versionCheck.stdout.trim())?.[1];
+      if (versionCheck.code !== 0 || Number(major || 0) < 28) {
+        steps.push({ step: 'docker_private_ports', ok: false });
+        throw new Error('Konsol privat membutuhkan Docker Engine 28 atau lebih baru.');
+      }
+    }
 
     // 2) Re-check port bentrok sesaat sebelum run (race condition guard)
-    await log('🔍 Mengecek ulang port...');
+    await log('🔍 Mengecek ulang port...', 'ports');
     const portCheck = await exec(ssh, `(command -v ss >/dev/null 2>&1 && ss -H -tulwn) || echo NOPORTTOOL`);
     if (!portCheck.stdout.includes('NOPORTTOOL')) {
       const lines = portCheck.stdout.split('\n');
@@ -353,7 +371,7 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
 
     // 4) Pull image dulu (biar error "image tidak ketemu / no internet" jelas
     //    terpisah dari error "gagal start container")
-    await log(`📦 Menarik image Docker (${IMAGE})... ini bisa makan waktu beberapa menit.`);
+    await log(`📦 Menarik image Docker (${IMAGE})... ini bisa makan waktu beberapa menit.`, 'image');
     const pull = await exec(ssh, `${sudo}docker pull ${IMAGE}`);
     if (pull.code !== 0) {
       steps.push({ step: 'docker_pull', ok: false, output: trimOutput(pull.stderr) });
@@ -366,7 +384,7 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
     //    devices: /dev/kvm, /dev/net/tun | cap_add: NET_ADMIN
     //    env: VERSION, RAM_SIZE, CPU_CORES, DISK_SIZE, USERNAME, PASSWORD[, LANGUAGE]
     //    ports: <web>:8006, <rdp>:3389/tcp, <rdp>:3389/udp
-    await log(`🚀 Menjalankan container Windows (${versionLabel(ver)})...`);
+    await log(`🚀 Menjalankan container Windows (${versionLabel(ver)})...`, 'launch');
     const envArgs = [
       `-e ${shQuote(`VERSION=${ver}`)}`,
       `-e ${shQuote(`RAM_SIZE=${ram}`)}`,
@@ -384,9 +402,8 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
       `--restart always`,
       `--stop-timeout 120`,
       ...envArgs,
-      `-p ${wPort}:8006`,
-      `-p ${rPort}:3389/tcp`,
-      `-p ${rPort}:3389/udp`,
+      ...(privateConsole ? [`-p 127.0.0.1:${wPort}:8006/tcp`, `-p 127.0.0.1:${rPort}:3389/tcp`] :
+        [`-p ${wPort}:8006`, `-p ${rPort}:3389/tcp`, `-p ${rPort}:3389/udp`]),
       `--device=/dev/kvm`,
       `--device=/dev/net/tun`,
       `--cap-add NET_ADMIN`,
@@ -406,9 +423,9 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
 
     // 6) Verifikasi container benar-benar hidup (bukan crash-loop) —
     //    dicek 2x dengan jeda supaya ketahuan kalau langsung restart terus.
-    await new Promise(r => setTimeout(r, 6000));
+    await wait(6000);
     let status1 = await exec(ssh, `${sudo}docker ps --filter "name=^/${name}$" --format '{{.Status}}'`);
-    await new Promise(r => setTimeout(r, 6000));
+    await wait(6000);
     let status2 = await exec(ssh, `${sudo}docker ps --filter "name=^/${name}$" --format '{{.Status}}'`);
 
     const running1 = status1.stdout.trim().toLowerCase().startsWith('up');
@@ -425,7 +442,7 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
     }
     steps.push({ step: 'verify', ok: true, output: status2.stdout.trim() });
 
-    await log('🎉 Container Windows AKTIF! Proses download & install Windows berjalan otomatis di background.');
+    await log('Container aktif. Proses pemasangan di dalam Windows masih berjalan.', 'boot');
 
     return {
       ok: true,
@@ -441,7 +458,7 @@ async function runInstall({ sshConfig, containerName, version, ramSize, cpuCores
       storagePath,
     };
   } catch (err) {
-    logger.error(`[WindowsInstaller] ${err.message}`);
+    logger.error(`[WindowsInstaller] berhenti di tahap ${steps.at(-1)?.step || 'connect'}`);
     return { ok: false, steps, message: err.message, containerName: name };
   } finally {
     if (ssh) { try { ssh.dispose(); } catch (_) {} }

@@ -234,6 +234,7 @@ async function showPremiumOffer(ctx) {
 async function buyPremiumWithBalance(ctx) {
   await ctx.answerCbQuery();
   const res = await payments.payOrderWithBalance({
+    telegram: ctx.telegram,
     telegramId: ctx.from.id, type: 'premium', amount: settings.premiumPrice,
     description: 'Beli Premium Akun', meta: { days: settings.premiumDurationDays },
   });
@@ -312,6 +313,7 @@ async function buyCatalogWithBalance(ctx, id) {
 
   await ctx.answerCbQuery();
   const res = await payments.payOrderWithBalance({
+    telegram: ctx.telegram,
     telegramId: ctx.from.id, type: 'catalog', amount: product.price,
     description: `Beli ${product.name}`, meta: { productId: product.id },
   });

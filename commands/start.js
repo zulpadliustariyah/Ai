@@ -62,6 +62,8 @@ async function sendMainMenu(ctx, edit = false, theme = 0) {
   const [primary, accent] = STYLES[theme];
   const button = (text, callback_data, style) => ({ text, callback_data, ...(style && { style }) });
   const rows = [
+    [button('☁️ Cloud Store', 'ec:home', primary), button('📦 Layanan Saya', 'ec:orders')],
+    [button('🖥 VPS Cloud', 'ec:tiers'), button('🌐 Domain & DNS', 'ec:dns')],
     [button('🚀 Claim Panel', 'menu_claim', primary), button('🖥️ Panel Saya', 'menu_mypanel')],
     [button('🛍️ Toko', 'menu_store', accent), button('💰 Dompet', 'menu_wallet')],
     [button('👤 Profil', 'menu_profile'), button('🎟️ Voucher', 'menu_voucher')],
@@ -74,6 +76,7 @@ async function sendMainMenu(ctx, edit = false, theme = 0) {
     const staff = [button('🛡️ Panel Admin', 'adm_dashboard')];
     if (isOwner) staff.push(button('👑 Panel Owner', 'own_dashboard'));
     rows.push(staff);
+    if (ctx.chat?.type === 'private') rows.push([button('🔐 API & Cloud Management', 'ec:admin')]);
     if (ctx.chat?.type === 'private') rows.push([button('🔥 Buat VPS Linode', 'lv:open', primary)]);
   } else if (isReseller) {
     rows.push([button('💼 Panel Reseller', 'res_dashboard')]);

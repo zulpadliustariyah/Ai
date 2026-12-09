@@ -3,3 +3,7 @@ node_modules/
 .env.*
 !.env.example
 logs/
+database/enterprise-cloud.sqlite*
+database/.receipt-delivery/
+
+database/.windows-key*

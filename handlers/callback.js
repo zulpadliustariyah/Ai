@@ -10,6 +10,7 @@ const storeCmd = require('../commands/store');
 const windowsCmd = require('../commands/windows');
 const ucCmd = require('../commands/ucinstaller');
 const linodeCmd = require('../commands/linode');
+const cloudCmd = require('../commands/cloud');
 const { withHomePhotoNavigation } = require('../utils/menuPhoto');
 const logger = require('../services/logger');
 const { esc } = require('../utils/format');
@@ -26,6 +27,10 @@ function parseOrderCancelData(data) {
 async function handleCallback(ctx) {
   const data = ctx.callbackQuery?.data;
   if (!data) return;
+  if (data.startsWith('ec:')) return cloudCmd.callback(ctx);
+  if ((data.startsWith('win_') || data === 'store_windows' || data === 'store_windows_private') && ctx.chat?.type !== 'private') {
+    return ctx.answerCbQuery('Buka installer Windows di chat pribadi.');
+  }
 
   // UpCloud Pterodactyl Installer (callback berawalan "uc:")
   if (data.startsWith('uc:')) { await ucCmd.handleCallback(ctx); return; }
@@ -173,13 +178,16 @@ async function handleCallback(ctx) {
     }
 
     // ── Install Windows (Docker VPS) ────────────────────────────────────────
-    if (data === 'store_windows') {
+    if (data === 'store_windows' || data === 'store_windows_private') {
       await ctx.answerCbQuery();
-      return windowsCmd.showWindowsOffer(ctx);
+      return windowsCmd.showWindowsOffer(ctx, data === 'store_windows_private');
     }
-    if (data === 'win_start') {
-      return windowsCmd.startWizard(ctx);
+    if (data === 'win_start' || data === 'win_start_private') {
+      return windowsCmd.startWizard(ctx, data === 'win_start_private');
     }
+    if (data.startsWith('win_page_')) return windowsCmd.versionsPage(ctx, Number(data.slice(9)));
+    if (data === 'win_history') return windowsCmd.showInstallHistory(ctx);
+    if (data.startsWith('win_progress_')) return windowsCmd.showInstallProgress(ctx, data.slice(13));
     if (data.startsWith('win_ver_')) {
       const code = data.replace('win_ver_', '');
       return windowsCmd.selectVersion(ctx, code);

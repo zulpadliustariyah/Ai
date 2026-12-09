@@ -5,6 +5,11 @@ const apexid = require('./apexid');
 const logger = require('./logger');
 const settings = require('../settings');
 const { esc, formatRupiah, formatDate, DIVIDER } = require('../utils/format');
+const { sendLegacyReceipt } = require('./receipts');
+const { progressSender } = require('./desktopProgress');
+const { open: openWindowsCredential } = require('./windowsCredentials');
+const { installAccess } = require('./windowsAccess');
+const activeWindows = new Map();
 
 // Samarkan host/IP VPS untuk disimpan di metadata riwayat (bukan kredensial,
 // cuma buat tampilan admin) — sisakan bagian depan biar tetap bisa dikenali.
@@ -83,13 +88,14 @@ async function fulfillDeposit(deposit, telegram) {
 }
 
 // ── Generic order (node panel / premium / katalog) ──────────────────────────
-async function payOrderWithBalance({ telegramId, type, amount, description, meta }) {
+async function payOrderWithBalance({ telegramId, type, amount, description, meta, telegram }) {
   const res = await db.deductBalance(telegramId, amount, { type: 'purchase', note: description });
   if (!res.ok) return { ok: false, msg: res.msg };
   const order = await db.createOrder({
     telegramId, type, amount, fee: 0, total: amount, method: 'balance',
     status: 'paid', paidAt: new Date().toISOString(), description, meta,
   });
+  void sendLegacyReceipt(db, telegram, order.id);
   return { ok: true, order };
 }
 
@@ -119,11 +125,23 @@ async function createOrderInvoiceQris({ telegramId, type, amount, description, m
 }
 
 async function fulfillOrder(order, telegram) {
+  if (order.type !== 'windows_install') return fulfillPaidOrder(order, telegram);
+  if (activeWindows.has(order.id)) return activeWindows.get(order.id);
+  const task = (async () => {
+    const live = await db.getOrder(order.id);
+    if (live?.type === 'windows_install') await fulfillPaidOrder(live, telegram);
+  })();
+  activeWindows.set(order.id, task);
+  try { return await task; } finally { activeWindows.delete(order.id); }
+}
+
+async function fulfillPaidOrder(order, telegram) {
   if (order.status === 'paid' && order.deliveredAt) return;
   if (order.status !== 'paid') {
     await db.updateOrder(order.id, { status: 'paid', paidAt: order.paidAt || new Date().toISOString() });
     order = await db.getOrder(order.id);
   }
+  if (order.method === 'qris') void sendLegacyReceipt(db, telegram, order.id);
 
   if (order.type === 'premium') {
     const days = order.meta?.days || settings.premiumDurationDays;
@@ -204,88 +222,71 @@ async function fulfillOrder(order, telegram) {
 async function fulfillWindowsInstall(order, telegram) {
   const windowsInstaller = require('./windowsInstaller');
   const meta = order.meta || {};
-  await db.updateOrder(order.id, { deliveredAt: new Date().toISOString() });
-
-  const sshConfig = {
-    host: meta.sshHost, port: meta.sshPort || 22, username: meta.sshUser,
-    password: meta.sshAuth === 'password' ? meta.sshSecret : undefined,
-    privateKey: meta.sshAuth === 'key' ? meta.sshSecret : undefined,
-  };
-
-  // Redact kredensial dari order tersimpan SEGERA setelah dibaca ke variabel
-  // lokal, supaya tidak nangkring dalam bentuk plaintext lebih lama dari perlu.
-  await db.updateOrder(order.id, {
-    meta: { ...meta, sshSecret: '[REDACTED]', winPassword: meta.winPassword ? '[REDACTED]' : meta.winPassword },
-  });
-
-  const containerName = `winbox-${order.telegramId}-${Date.now().toString(36)}`;
+  const { sshSecret, winPassword, sshSecretEnvelope, winPasswordEnvelope, ...publicMeta } = meta;
+  await db.updateOrder(order.id, { deliveredAt: new Date().toISOString(), meta: publicMeta });
+  const containerName = `winbox-${order.telegramId}-${order.id.slice(3)}`;
   const winRecord = await db.createWindowsInstall({
-    telegramId: order.telegramId, orderId: order.id, status: 'installing',
+    telegramId: order.telegramId, orderId: order.id, status: 'installing', progressStage: 'queued',
     version: meta.winVersion, containerName, sshHostMasked: maskHost(meta.sshHost),
   });
-
-  const chatId = order.telegramId;
-  let progressMsgId = null;
-  const progressLines = [`🪟 *INSTALASI WINDOWS DIMULAI*`, ``];
-  const sendOrEdit = async (text) => {
-    if (!telegram) return;
-    const body = text.slice(0, 4000);
-    try {
-      if (!progressMsgId) {
-        const m = await telegram.sendMessage(chatId, body, { parse_mode: 'MarkdownV2' });
-        progressMsgId = m.message_id;
-      } else {
-        await telegram.editMessageText(chatId, progressMsgId, undefined, body, { parse_mode: 'MarkdownV2' });
-      }
-    } catch (_) {
-      try { await telegram.sendMessage(chatId, body, { parse_mode: 'MarkdownV2' }); } catch (_) {}
-    }
-  };
-  await sendOrEdit(progressLines.join('\n'));
+  const update = progressSender(telegram, order.telegramId, 'windows', windowsInstaller.versionLabel(meta.winVersion));
+  const reply_markup = { inline_keyboard: [[{ text: 'Lihat status', callback_data: 'win_progress_' + order.id }]] };
+  await update('queued', { reply_markup });
 
   let result;
   try {
-    result = await windowsInstaller.runInstall(
-      {
-        sshConfig, containerName,
-        version: meta.winVersion, ramSize: meta.winRam, cpuCores: meta.winCpu, diskSize: meta.winDisk,
-        winUsername: meta.winUsername, winPassword: meta.winPassword,
-        webPort: meta.winWebPort, rdpPort: meta.winRdpPort,
-      },
-      async (msg) => { progressLines.push(esc(msg)); await sendOrEdit(progressLines.join('\n')); }
-    );
-  } catch (err) {
-    logger.error(`[WindowsInstall] fulfill error: ${err.message}`);
-    result = { ok: false, message: err.message };
+    const sshCredential = openWindowsCredential(meta, 'sshSecret');
+    const desktopPassword = openWindowsCredential(meta, 'winPassword');
+    if (!sshCredential || !desktopPassword || sshCredential === '[REDACTED]') throw new Error('Missing Windows credentials');
+    const sshConfig = {
+      host: meta.sshHost, port: meta.sshPort || 22, username: meta.sshUser,
+      password: meta.sshAuth === 'password' ? sshCredential : undefined,
+      privateKey: meta.sshAuth === 'key' ? sshCredential : undefined,
+    };
+    result = await windowsInstaller.runInstall({
+      sshConfig, containerName, version: meta.winVersion, ramSize: meta.winRam, cpuCores: meta.winCpu,
+      diskSize: meta.winDisk, winUsername: meta.winUsername, winPassword: desktopPassword,
+      webPort: meta.winWebPort, rdpPort: meta.winRdpPort, privateConsole: Boolean(meta.privateConsole),
+    }, async (_message, stage) => {
+      if (!stage || stage === 'boot') return;
+      await db.updateWindowsInstall(winRecord.id, { progressStage: stage });
+      await update(stage, { reply_markup });
+    });
+  } catch {
+    logger.error(`[WindowsInstall] Tidak dapat menjalankan pesanan ${order.id}`);
+    result = { ok: false };
   }
 
   if (result.ok) {
-    await db.updateWindowsInstall(winRecord.id, { status: 'running', webPort: result.webPort, rdpPort: result.rdpPort });
-    await sendOrEdit([
-      ...progressLines, ``, `${esc(DIVIDER)}`,
-      `✅ *SELESAI\\!*`,
-      ``,
-      `🌐 Web viewer \\(pantau proses install Windows\\) : \`http://${esc(meta.sshHost)}:${result.webPort}\``,
-      `🖥 RDP \\(dipakai setelah Windows selesai install\\) : \`${esc(meta.sshHost)}:${result.rdpPort}\``,
-      `👤 Username : \`${esc(result.username)}\``,
-      `🔑 Password : \`${esc(result.password)}\``,
-      ``,
-      `⏳ Download \\+ install Windows berjalan otomatis di background \\(bisa 10\\-40 menit tergantung versi & koneksi VPS\\)\\. Buka Web viewer di atas untuk memantau progressnya secara langsung\\.`,
-    ].join('\n'));
+    await db.updateWindowsInstall(winRecord.id, { status: 'running', progressStage: 'boot', webPort: result.webPort, rdpPort: result.rdpPort });
+    await update('boot', { detail: installAccess(meta, result), reply_markup });
+    try {
+      await telegram?.sendMessage(order.telegramId,
+        `🔐 Akun Windows
+Pengguna: ${result.username}
+Sandi: ${result.password}
+Gunakan setelah Windows selesai dipasang. Simpan pesan ini secara pribadi.`,
+        { protect_content: true });
+    } catch { /* Telegram availability must not change payment or guest state. */ }
   } else {
-    await db.updateWindowsInstall(winRecord.id, { status: 'failed', error: result.message });
-    await sendOrEdit([
-      ...progressLines, ``, `${esc(DIVIDER)}`,
-      `❌ *INSTALASI GAGAL* : ${esc(result.message || 'Terjadi kesalahan tidak diketahui')}`,
-      ``,
-      `Dana kamu sebesar *${esc(formatRupiah(order.total))}* sudah dikembalikan ke saldo bot kamu\\.`,
-    ].join('\n'));
-    await db.addBalance(order.telegramId, order.total, { type: 'refund', note: `Refund gagal install Windows: ${order.id}` });
+    const failedStep = result.steps?.at(-1)?.step || 'credentials_or_ssh';
+    await db.updateWindowsInstall(winRecord.id, { status: 'failed', progressStage: 'failed', failedStep });
+    let refunded = false;
+    try {
+      if (Number.isSafeInteger(order.total) && order.total > 0) {
+        refunded = (await db.addBalance(order.telegramId, order.total, { type: 'refund', note: `Refund gagal install Windows: ${order.id}` })) != null;
+      }
+    } catch { /* report uncertain refund without claiming it succeeded */ }
+    if (refunded) await db.updateWindowsInstall(winRecord.id, { refundedAt: new Date().toISOString(), progressStage: 'refunded' });
+    await update(refunded ? 'refunded' : 'failed', {
+      detail: refunded ? `${formatRupiah(order.total)} dikembalikan ke saldo bot.` : 'Cek status dana lewat bantuan APXID.',
+      reply_markup,
+    });
   }
 
   await db.logAudit({
     type: 'windows_install', telegramId: order.telegramId,
-    detail: `Order ${order.id} — ${result.ok ? 'sukses' : 'gagal: ' + result.message} (container: ${containerName})`,
+    detail: `Order ${order.id} — ${result.ok ? 'container aktif; instalasi guest belum diverifikasi' : 'pemasang gagal'} (container: ${containerName})`,
   });
 }
 

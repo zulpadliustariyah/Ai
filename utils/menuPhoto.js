@@ -17,7 +17,10 @@ async function retireMessage(ctx) {
 }
 
 function withHomePhotoNavigation(ctx) {
-  if (!hasHomePhoto(ctx)) return ctx;
+  const message = ctx.callbackQuery?.message;
+  const isCloudPhoto = message?.photo?.length && message.reply_markup?.inline_keyboard?.some(
+    row => row.some(button => button.callback_data?.startsWith('ec:')));
+  if (!hasHomePhoto(ctx) && !isCloudPhoto) return ctx;
   const adapted = Object.create(ctx);
   let replacement;
   adapted.editMessageText = async (text, extra) => {

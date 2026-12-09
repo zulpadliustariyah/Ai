@@ -6,6 +6,7 @@ const adminCmd = require('../commands/admin');
 const storeCmd = require('../commands/store');
 const windowsCmd = require('../commands/windows');
 const ucCmd = require('../commands/ucinstaller');
+const cloudCmd = require('../commands/cloud');
 const settings = require('../settings');
 const logger = require('../services/logger');
 const { esc, formatRupiah } = require('../utils/format');
@@ -14,6 +15,7 @@ const { Markup } = require('telegraf');
 async function handleText(ctx) {
   const from = ctx.from;
   const text = ctx.message?.text;
+  if (await cloudCmd.text(ctx)) return;
 
   // Wizard UpCloud Installer: bila ada sesi aktif, teks (termasuk yang diawali "/") adalah input wizard.
   if (typeof text === 'string' && await ucCmd.handleText(ctx)) return;
@@ -22,6 +24,7 @@ async function handleText(ctx) {
 
   const session = await db.getSession(from.id);
   if (!session) return;
+  if (session.step?.startsWith('win_') && ctx.chat?.type !== 'private') return;
 
   try {
     switch (session.step) {

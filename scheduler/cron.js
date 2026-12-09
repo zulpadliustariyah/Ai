@@ -244,6 +244,7 @@ function startScheduler(bot) {
   const pollMs = Math.max(5, settings.payment.statusPollIntervalSec) * 1000;
   setInterval(() => {
     payments.pollPendingPayments(bot.telegram).catch(err => logger.error(`QRIS poller error: ${err.message}`));
+    require('../services/cloud').poll(bot.telegram).catch(() => logger.error('Enterprise Cloud QRIS poller unavailable'));
   }, pollMs);
   logger.info(`QRIS payment poller scheduled every ${settings.payment.statusPollIntervalSec}s`);
 

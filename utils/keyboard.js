@@ -251,6 +251,8 @@ function resellerDashboard() {
 // ── Store / Wallet menu ────────────────────────────────────────────────────────
 function storeMenu() {
   return Markup.inlineKeyboard([
+    [Markup.button.callback('☁️ Cloud Store', 'ec:home'), Markup.button.callback('🖥 VPS Cloud', 'ec:tiers')],
+    [Markup.button.callback('🖥 Desktop & RDP', 'ec:desktop')],
     [Markup.button.callback('🖧 Node Premium', 'store_nodes')],
     [Markup.button.callback('⭐ Premium Akun', 'store_premium')],
     [Markup.button.callback('🪟 Install Windows (VPS)', 'store_windows')],
@@ -322,23 +324,29 @@ function catalogListKeyboard(products, page, total) {
 }
 
 // ── Install Windows (dockur/windows) di VPS user ─────────────────────────────
-function windowsOfferKeyboard() {
+function windowsOfferKeyboard(privateConsole = false) {
   return Markup.inlineKeyboard([
-    [Markup.button.callback('▶️ Mulai Cek & Pasang', 'win_start')],
+    [Markup.button.callback('▶️ Pilih versi Windows', privateConsole ? 'win_start_private' : 'win_start')],
     [Markup.button.callback('❌ Batal', 'menu_store')],
   ]);
 }
 
-// Kurasi versi paling umum dipakai supaya keyboard tidak kepanjangan —
-// daftar lengkap tetap ada di services/windowsInstaller.js (VERSIONS).
-function windowsVersionKeyboard() {
-  return Markup.inlineKeyboard([
-    [Markup.button.callback('🟦 Windows 11 Pro', 'win_ver_11'), Markup.button.callback('🟦 Windows 11 LTSC', 'win_ver_11l')],
-    [Markup.button.callback('🟩 Windows 10 Pro', 'win_ver_10'), Markup.button.callback('🟩 Windows 10 LTSC', 'win_ver_10l')],
-    [Markup.button.callback('🟧 Server 2022', 'win_ver_2022'), Markup.button.callback('🟧 Server 2019', 'win_ver_2019')],
-    [Markup.button.callback('⬜ Windows 7 Ultimate', 'win_ver_7u'), Markup.button.callback('⬜ Windows XP', 'win_ver_xp')],
-    [Markup.button.callback('❌ Batal', 'menu_store')],
-  ]);
+// Bagi edisi Windows ke beberapa halaman supaya keyboard tetap ringkas.
+function windowsVersionKeyboard(page = 0) {
+  const { versionLabel } = require('../services/windowsInstaller');
+  const groups = [
+    ['11','11l','11e','10','10l','10e'],
+    ['2025','2022','2019','2016','2012','2008','2003'],
+    ['8e','7u','vu','xp','2k'],
+  ];
+  const editions = groups[page] || groups[0];
+  const rows = [];
+  for (let i = 0; i < editions.length; i += 2) rows.push(editions.slice(i, i + 2).map(code =>
+    Markup.button.callback(versionLabel(code), 'win_ver_' + code)));
+  rows.push(['Windows 10/11','Server','Edisi lama'].map((label, i) =>
+    Markup.button.callback((i === page ? '• ' : '') + label, 'win_page_' + i)));
+  rows.push([Markup.button.callback('⬅ Desktop & RDP', 'ec:desktop')]);
+  return Markup.inlineKeyboard(rows);
 }
 
 function windowsConfirmKeyboard() {
@@ -349,9 +357,9 @@ function windowsConfirmKeyboard() {
   ]);
 }
 
-function windowsPrecheckFailedKeyboard() {
+function windowsPrecheckFailedKeyboard(privateConsole = false) {
   return Markup.inlineKeyboard([
-    [Markup.button.callback('🔁 Coba VPS Lain', 'store_windows')],
+    [Markup.button.callback('🔁 Coba VPS Lain', privateConsole ? 'store_windows_private' : 'store_windows')],
     [Markup.button.callback('⬅️ Kembali ke Toko', 'menu_store')],
   ]);
 }
