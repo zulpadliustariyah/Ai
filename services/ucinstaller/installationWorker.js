@@ -23,6 +23,7 @@ class Job {
   }
 
   cancel() {
+    if (this.cancellable === false) return;
     this.cancelled = true;
     if (this.onCancel) { try { this.onCancel(); } catch (_) {} }
   }
@@ -88,7 +89,7 @@ function finish(job) {
 const get = (id) => jobs.get(id) || null;
 function cancelByUser(userId) {
   let n = 0;
-  for (const j of jobs.values()) if (j.userId === userId && j.status !== 'done') { j.cancel(); n++; }
+  for (const j of jobs.values()) if (j.userId === userId && j.status !== 'done' && j.cancellable !== false) { j.cancel(); n++; }
   return n;
 }
 

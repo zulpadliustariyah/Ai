@@ -137,10 +137,15 @@ async function attempt(conf) {
   try { await ssh.connect(conf); return ssh; } catch (e) { try { ssh.dispose(); } catch (_) {} throw e; }
 }
 
-async function connect({ host, port, username, password, privateKey, passphrase, connectTimeoutMs }) {
+async function connect({ host, port, username, password, privateKey, passphrase, connectTimeoutMs, hostFingerprint }) {
   // Persis seperti installer lama (nodeInstaller/windowsInstaller → connectSSH):
   // satu percobaan, tanpa hostVerifier / keepalive / tryKeyboard / konfigurasi cadangan.
   const conf = { host, port: port || 22, username: username || 'root', readyTimeout: connectTimeoutMs || cfg.SSH_READY_TIMEOUT_MS };
+  if (hostFingerprint) {
+    conf.algorithms = { serverHostKey: ['ssh-ed25519'] };
+    conf.hostHash = 'sha256';
+    conf.hostVerifier = hash => fpFromHex(hash) === hostFingerprint;
+  }
   if (privateKey) { conf.privateKey = privateKey; if (passphrase) conf.passphrase = passphrase; } else conf.password = password;
 
   let ssh;
@@ -151,7 +156,7 @@ async function connect({ host, port, username, password, privateKey, passphrase,
     throw explainSshError(e);
   }
 
-  const remote = new Remote(ssh, { sudo: false, hostFp: null, newHost: false });
+  const remote = new Remote(ssh, { sudo: false, hostFp: hostFingerprint || null, newHost: false });
   const id = await remote.run('echo "UC_UID=$(id -u)"');
   const m = id.stdout.match(/UC_UID=(\d+)/);
   if (!m) {

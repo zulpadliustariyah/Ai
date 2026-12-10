@@ -10,7 +10,11 @@ const rrName = value => value.length <= 253 && value.split('.').every(label =>
 
 function recordInput(provider, zone, { name, type, content, ttl, proxied = false, priority }) {
   const suffix = zone.toLowerCase().replace(/\.$/, '');
-  const relative = name.trim().toLowerCase().replace(/\.$/, '');
+  const raw = name.trim().toLowerCase();
+  const stripped = raw.replace(/\.$/, '');
+  const relative = stripped === suffix ? '@' : stripped.endsWith('.' + suffix) ?
+    stripped.slice(0, -suffix.length - 1) : stripped;
+  if (raw.endsWith('.') && relative === stripped) throw new Error('Nama record berada di luar zona.');
   if (!host(suffix) || (relative !== '@' && !rrName(relative))) throw new Error('Nama record tidak valid.');
   if (!TYPES.includes(type) || (provider === 'civo' && (type === 'AAAA' || proxied))) {
     throw new Error('Jenis record atau proxy ini tidak didukung provider.');
@@ -26,7 +30,9 @@ function recordInput(provider, zone, { name, type, content, ttl, proxied = false
     throw new Error('TTL tidak valid. Proxy Cloudflare memerlukan TTL otomatis (1).');
   }
   if (type === 'MX' && (!Number.isInteger(priority) || priority < 0 || priority > 65535)) throw new Error('Prioritas MX tidak valid.');
-  return { relative, name: relative === '@' ? suffix : `${relative}.${suffix}`, type, content: target, ttl,
+  const qualified = relative === '@' ? suffix : `${relative}.${suffix}`;
+  if (!rrName(qualified)) throw new Error('Nama record terlalu panjang.');
+  return { relative, name: qualified, type, content: target, ttl,
     ...(provider === 'cloudflare' && ['A', 'AAAA', 'CNAME'].includes(type) && { proxied }),
     ...(type === 'MX' && { priority }) };
 }
@@ -39,16 +45,24 @@ function createDNS(accounts) {
   }
   async function zone(owner, accountId, zoneId) {
     const conn = connection(owner, accountId);
-    const selected = (await conn.api.zones()).find(z => z.id === zoneId && typeof z.name === 'string');
+    const bound = JSON.parse(conn.row.info).zone;
+    if (bound && bound.id !== zoneId) throw new Error('Zone tidak terotorisasi.');
+    const selected = bound ? await conn.api.zone(zoneId) :
+      (await conn.api.zones()).find(z => z.id === zoneId && typeof z.name === 'string');
     if (!selected) throw new Error('Zone tidak terotorisasi.');
     const live = connection(owner, accountId);
     if (live.sealed !== conn.sealed) throw new Error('Akun DNS berubah. Buka kembali.');
     return { ...live, zone: selected };
   }
-  return {
+  const writes = new Set();
+  const domains = {
     async zones(owner, accountId) {
-      return (await connection(owner, accountId).api.zones()).map(z => ({ id: z.id, name: z.name }));
+      const conn = connection(owner, accountId);
+      const bound = JSON.parse(conn.row.info).zone;
+      if (bound) return [(await zone(owner, accountId, bound.id)).zone];
+      return (await conn.api.zones()).map(z => ({ id: z.id, name: z.name }));
     },
+    async zone(owner, accountId, zoneId) { return (await zone(owner, accountId, zoneId)).zone; },
     async records(owner, accountId, zoneId) {
       return (await zone(owner, accountId, zoneId)).api.records(zoneId);
     },
@@ -68,7 +82,27 @@ function createDNS(accounts) {
         throw err;
       }
     },
+    async createOnce(owner, actor, accountId, zoneId, input) {
+      const conn = await zone(owner, accountId, zoneId);
+      const body = recordInput(conn.row.provider, conn.zone.name, input);
+      const key = zoneId + '/' + body.name;
+      if (writes.has(key)) throw new Error('Record sedang dibuat. Periksa kembali zona.');
+      writes.add(key);
+      try {
+        const matches = (await conn.api.records(zoneId)).filter(r => r.name?.toLowerCase().replace(/\.$/, '') === body.name);
+        const same = matches.find(r => r.type === body.type && r.content?.replace(/\.$/, '').toLowerCase() ===
+          body.content.replace(/\.$/, '').toLowerCase() && r.ttl === body.ttl && Boolean(r.proxied) === Boolean(body.proxied));
+        const latest = connection(owner, accountId);
+        if (latest.sealed !== conn.sealed) throw new Error('Akun DNS berubah. Buka kembali.');
+        if (same) return { record: same, unchanged: true };
+        if (matches.some(r => r.type === body.type || r.type === 'CNAME' || body.type === 'CNAME')) {
+          throw new Error('Record sudah ada dengan nilai berbeda. Edit dari pengelola DNS.');
+        }
+        return { record: await domains.write(owner, actor, accountId, zoneId, 'POST', null, input), unchanged: false };
+      } finally { writes.delete(key); }
+    },
   };
+  return domains;
 }
 
 async function propagation(name, type, expected, proxied, resolver = new Resolver({ timeout: 2800, tries: 1 }), priority) {

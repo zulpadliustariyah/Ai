@@ -41,9 +41,15 @@ Akun **Linode / Akamai** yang tersimpan langsung tersedia di **Buat VPS Linode**
 
 ### Mengatur penjualan dari bot
 
-Buka **API, Token & Cloud → Penjualan Cloud**. Owner dapat menambahkan atau mengganti kunci QRIS ApexID setelah bot menguji koneksi. Kunci ini digunakan untuk Cloud Store; pembayaran lama di luar Cloud Store tetap memakai konfigurasi gateway lama. Selesaikan invoice aktif atau kasus pembayaran yang masih diperiksa sebelum mengganti kunci.
+<!-- coderabbit-ai-generated:v1 -->
 
-Setelah transaksi uji resmi berhasil, Admin atau Owner dapat mengaktifkan penjualan VPS dan RDP Linux dari menu yang sama. Jeda penjualan menghentikan invoice baru; pelanggan yang sudah membayar masih dapat memproses pesanan. Konfigurasi gateway terdahulu tetap menjadi bawaan sampai ada pengaturan dari Telegram.
+<!-- coderabbit-ai-generated-section:v1:25b7b42252b5b98d3bd80f934c4d1c8394e0a534841ca417eb2400f890bcf565 -->
+
+Buka **Panel Admin → Settings → API, Token & Cloud → Penjualan Cloud**. Cloud Store memakai QRIS dari `settings.js` jika Owner belum menyimpan pengganti tersendiri. Jalankan **Uji koneksi QRIS** untuk mengecek token tanpa membuat invoice. Pilih **Aktifkan VPS + RDP** untuk membuka kedua produk, atau ubah masing-masing status dari panel yang sama.
+
+Jika Cloud Store sudah memakai kunci terpisah, Owner dapat memilih **Gunakan QRIS dari settings.js** setelah semua invoice aktif dan pemeriksaan pembayaran selesai. Jeda penjualan menghentikan invoice baru; pelanggan yang sudah membayar masih dapat memproses pesanan. Lihat [panduan alur Telegram Cloud Store](APXID_CLOUD_TELEGRAM.md) untuk harga RDP, pemasangan aplikasi, dan subdomain.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Menyiapkan penjualan Civo
 

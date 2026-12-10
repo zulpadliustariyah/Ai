@@ -35,6 +35,7 @@ bot.use(checkBlacklist);
 // ── Ensure user registered ────────────────────────────────────────────────────
 const { registerUser } = require('./middlewares/auth');
 bot.use(registerUser);
+bot.use((ctx, next) => ctx.state.cloudSecretInput ? cloudCmd.text(ctx) : next());
 
 // Load required channels into settings from DB at startup
 (async () => {

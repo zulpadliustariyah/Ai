@@ -11,10 +11,17 @@ function createPanel(now) {
 
   function current(ctx) {
     const saved = panels.get(chatId(ctx));
-    if (saved?.until > now()) return saved;
-    panels.delete(chatId(ctx));
     const from = message(ctx);
-    if (from?.message_id && format(from) && !from.has_protected_content) return { id: from.message_id, type: format(from) };
+    const clicked = from?.message_id && format(from) && !from.has_protected_content ?
+      { id: from.message_id, type: format(from) } : null;
+    if (saved?.until > now()) {
+      // /start and the other main menus produce a new message. A tap on a newer menu
+      // must update that menu, not a Cloud panel further up the chat.
+      if (clicked?.id > saved.id) return { ...clicked, previous: saved };
+      return saved;
+    }
+    panels.delete(chatId(ctx));
+    return clicked;
   }
 
   function remember(ctx, id, type) {
@@ -33,6 +40,12 @@ function createPanel(now) {
     }
   }
 
+  async function keep(ctx, panel, edited, type) {
+    const id = edited?.message_id || panel?.id;
+    remember(ctx, id, type);
+    if (id && panel?.previous?.id && id !== panel.previous.id) await retire(ctx, panel.previous);
+  }
+
   async function render(ctx, type, content, options) {
     const panel = current(ctx);
     const from = message(ctx);
@@ -49,20 +62,27 @@ function createPanel(now) {
         } else if (panel && tg?.editMessageText) {
           edited = await tg.editMessageText(chatId(ctx), panel.id, undefined, content, options);
         } else edited = await ctx.editMessageText(content, options);
-        remember(ctx, edited?.message_id || panel?.id, type);
+        await keep(ctx, panel, edited, type);
         return edited;
       } catch (err) {
         const error = description(err);
         if (/message is not modified/i.test(error)) {
-          remember(ctx, panel?.id, type);
+          await keep(ctx, panel, null, type);
           return;
         }
         // A timeout or rate limit can leave the last edit applied. Don't send a second panel.
-        if (panel && !/message (?:to edit not found|can.t be edited)|there is no (?:text|media)|can.t change/i.test(error)) return;
+        if (panel) {
+          const rejectedTarget = /message (?:to edit not found|can.t be edited|(?:identifier|id) is (?:not specified|invalid)|is inaccessible)|message_id_invalid|there is no (?:text|media)|can.t change/i.test(error);
+          const code = Number(err?.response?.error_code ?? err?.code);
+          if (!rejectedTarget) {
+            if (!Number.isInteger(code) || code < 400 || code === 429 || code >= 500) return;
+            throw err; // A rejected payload is different from an uncertain edit.
+          }
+        }
       }
     }
     const sent = type === 'photo' ? await ctx.replyWithPhoto(content, options) : await ctx.reply(content, options);
-    remember(ctx, sent?.message_id, type);
+    await keep(ctx, panel, sent, type);
     if (sent?.message_id && panel && sent.message_id !== panel.id) await retire(ctx, panel);
     return sent;
   }

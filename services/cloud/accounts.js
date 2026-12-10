@@ -38,12 +38,16 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
     });
   }
 
-  async function validateDraft({ owner, provider, token, id = randomUUID(), actor }) {
+  async function validateDraft({ owner, provider, token, id = randomUUID(), actor, zoneId }) {
     const current = get(owner, id);
     if (current && current.provider !== provider) throw new Error('Provider tidak cocok.');
     const original = current ? envelope(id) : null;
     try {
-      const info = await adapter(provider, token).validate();
+      const bound = current && JSON.parse(current.info).zone?.id;
+      if (zoneId && (provider !== 'cloudflare' || !/^[a-f0-9]{32}$/i.test(zoneId) || (bound && bound !== zoneId))) {
+        throw new Error('Zone ID Cloudflare tidak valid.');
+      }
+      const info = await adapter(provider, token).validate(bound || zoneId);
       return { id, info, original, sealed: vault.seal(token, credentialScope(id)) };
     } catch (err) {
       audit(actor, 'account.validation', id, code(err));
@@ -66,11 +70,11 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
   }
 
   async function health(owner, id, actor) {
-    const { api, sealed } = access(owner, id, { probe: true });
+    const { api, sealed, row } = access(owner, id, { probe: true });
     let status = 'healthy';
     let info;
     let outcome = 'ok';
-    try { info = await api.validate(); }
+    try { info = await api.validate(JSON.parse(row.info).zone?.id); }
     catch (err) {
       outcome = code(err);
       status = err?.status === 401 ? 'invalid' : 'error';
@@ -109,23 +113,28 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
     if (row.provider !== 'civo' || row.health === 'invalid') return [{ state: 'PROVIDER ERROR', region, reason: 'INVALID_TOKEN' }];
     const key = region || '*';
     const hit = cache.get(id)?.get(key);
-    if (!fresh && hit?.expires > now()) return hit.promise;
+    if (!fresh && hit && (hit.pending || hit.expires > now())) return hit.promise;
     const regional = cache.get(id) || new Map();
     cache.set(id, regional);
     const startingEnvelope = envelope(id);
-    const promise = (async () => {
+    const entry = { pending: true, expires: 0 };
+    entry.promise = (async () => {
       try {
         const { api, sealed } = access(0, id, { management: true });
         const regions = (await api.regions()).filter(r => !region || r.code === region);
         if (!regions.length) return [{ state: 'OUT OF STOCK', region, reason: 'NO_COMPUTE_REGION' }];
         const results = [];
-        for (const item of regions) {
-          try { results.push(await api.inventory(item.code, item)); }
-          catch (err) {
-            audit(0, 'inventory.region', id, code(err));
-            if (err?.status === 401) throw err;
-            results.push({ state: 'PROVIDER ERROR', region: item.code, reason: code(err) });
-          }
+        for (let start = 0; start < regions.length; start += 2) {
+          const batch = await Promise.all(regions.slice(start, start + 2).map(async item => {
+            try { return await api.inventory(item.code, item); }
+            catch (err) {
+              audit(0, 'inventory.region', id, code(err));
+              return { state: 'PROVIDER ERROR', region: item.code, reason: code(err), invalid: err?.status === 401 };
+            }
+          }));
+          const invalid = batch.find(item => item.invalid);
+          if (invalid) throw new ProviderError(invalid.reason, 401);
+          results.push(...batch);
         }
         if (envelope(id) !== sealed || !get(0, id)?.enabled) return [{ state: 'TEMPORARILY DISABLED', region }];
         return results;
@@ -135,9 +144,12 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
           id, id, startingEnvelope);
         return [{ state: 'PROVIDER ERROR', region, reason: code(err) }];
       }
-    })();
-    regional.set(key, { expires: now() + 60_000, promise });
-    return promise;
+    })().finally(() => {
+      entry.pending = false;
+      entry.expires = now() + 60_000;
+    });
+    regional.set(key, entry);
+    return entry.promise;
   }
 
   return { audit, all, get, access, credential, health, change, inventory, validateDraft, save };

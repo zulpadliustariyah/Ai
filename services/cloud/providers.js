@@ -142,6 +142,11 @@ function civo(request) {
 }
 
 function cloudflare(request) {
+  async function zone(zoneId) {
+    const data = await request('/zones/' + enc(zoneId));
+    if (!data?.success || data.result?.id !== zoneId || typeof data.result.name !== 'string') throw invalidData();
+    return { id: data.result.id, name: data.result.name };
+  }
   async function pages(route) {
     const all = [];
     for (let page = 1; page <= 100; page++) {
@@ -153,12 +158,14 @@ function cloudflare(request) {
     throw invalidData();
   }
   return {
-    async validate() {
+    async validate(zoneId) {
+      if (zoneId) return { zone: await zone(zoneId) };
       const data = await request('/user/tokens/verify');
       if (!data?.success || data.result?.status !== 'active') throw new ProviderError('INVALID_TOKEN', 401);
       return { zones: (await pages('/zones')).length };
     },
     zones: () => pages('/zones'),
+    zone,
     records: zone => pages(`/zones/${enc(zone)}/dns_records`),
     async dnsWrite(zone, method, id, record) {
       const { relative, ...body } = record || {};

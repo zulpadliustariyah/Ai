@@ -9,6 +9,7 @@ const { providers, ProviderError } = require('../services/cloud/providers');
 const { TIERS, DURATIONS, ENTRY_PRICE, entrySize } = require('../services/cloud/commerce');
 const { TYPES, recordInput, propagation } = require('../services/cloud/dns');
 const { matchOffers, offerKey } = require('../services/cloud/experience');
+const { createToolUI, appActions, dnsActions, toolSteps, sensitiveSteps } = require('./cloud-tools');
 const { createCareUI, careActions, ticketSteps } = require('./cloud-care');
 const { productName, buyerKey, publicIPv4, supportsDesktop } = require('../services/cloud/rdp');
 const { stageInfo, renderProgress } = require('../services/desktopProgress');
@@ -64,10 +65,17 @@ const protectedView = async (ctx, text) => ctx.reply(text, { protect_content: tr
 const orderFilters = { all: 'Semua', awaiting: 'Menunggu pembayaran', paid: 'Sudah dibayar', attention: 'Perlu tindakan', finished: 'Selesai / ditutup' };
 const sorts = { price: 'Termurah', ram: 'RAM terbesar', cpu: 'CPU terbanyak' };
 
-function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
+function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWaitMs = 6500, catalogLoadingMs = 300 } = {}) {
   const sessions = new Map();
-  const busy = new Set();
+  const busy = new Map();
+  const catalogLoads = new Map();
   const panel = createPanel(now);
+  function begin(uid) {
+    const operation = Symbol();
+    busy.set(uid, operation);
+    return () => { if (busy.get(uid) === operation) busy.delete(uid); };
+  }
+  const acknowledge = (ctx, text) => Promise.resolve().then(() => ctx.answerCbQuery(text)).catch(() => {});
   const getSession = user => {
     const s = sessions.get(user);
     if (s?.until > now()) return s;
@@ -81,7 +89,8 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
   }
   async function view(ctx, title, lines, rows = [], options = {}) {
     const text = [title, divider, ...lines].join('\n');
-    const opts = { ...options, reply_markup: { inline_keyboard: [...rows, back] } };
+    const { compact, ...telegramOptions } = options;
+    const opts = { ...telegramOptions, reply_markup: { inline_keyboard: compact ? rows : [...rows, back] } };
     return options.protect_content ? ctx.reply(text, opts) : panel.text(ctx, text, opts);
   }
   function picture(ctx, photo, title, lines, rows) {
@@ -167,16 +176,20 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
     return showFamilies(ctx);
   }
   const careUI = createCareUI({ cb, view, menu, own, set, confirm, prompt, date, now });
+  const toolsUI = createToolUI({ cb, view, menu, own, set, confirm, prompt, date, tokenHelp });
 
   async function accountScreen(ctx, cloud, scope, id) {
     const account = cloud.accounts.get(scope, id);
     if (!account) return view(ctx, 'API & CLOUD MANAGEMENT', ['Akun tidak ditemukan.']);
     const tag = scope === 0 ? 's' : 'u';
-    const fields = Object.entries(JSON.parse(account.info)).map(([k, v]) => `${k}: ${String(v).slice(0, 100)}`);
+    const info = JSON.parse(account.info);
+    const fields = Object.entries(info).filter(([k]) => k !== 'zone').map(([k, v]) => `${k}: ${String(v).slice(0, 100)}`);
+    if (info.zone) fields.push('Zona: ' + info.zone.name, 'Zone ID: ' + info.zone.id);
     const rows = [[cb('Uji koneksi', `health:${tag}:${id}`), cb('Ganti token', `rotate:${tag}:${id}`)],
       [cb('Ubah nama', `rename:${tag}:${id}`), cb(account.enabled ? 'Nonaktifkan' : 'Aktifkan', `toggle:${tag}:${id}`)],
       [cb('Hapus akun', `delete:${tag}:${id}`)]];
-    if (['cloudflare', 'civo'].includes(account.provider)) rows.push([cb('Zona DNS', `zones:${tag}:${id}`)]);
+    if (['cloudflare', 'civo'].includes(account.provider)) rows.push([cb('Zona DNS', `zones:${tag}:${id}`),
+      ...(scope !== 0 && account.provider === 'cloudflare' ? [cb('Buat subdomain', 'cfquick:' + id)] : [])]);
     if (scope === 0 && account.provider === 'civo') rows.push(
       [cb('Buat VPS · Rp0 di bot', 'staffcat:vps:' + id), cb('Atur harga', 'pricing:' + id)],
       [cb('Inventaris', 'inventory:' + id), cb('Daftar VPS', 'instances:' + id)]);
@@ -200,6 +213,8 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
     if (row.state === 'stock_review' && !c.staffProvision) rows.push([cb('Lihat alternatif', 'alternatives:' + id)]);
     if (row.state === 'active') rows.push(c.product === 'rdp' ?
       [cb('🖥 Akses Desktop RDP', 'rdpaccess:' + id), cb('Kelola VPS', 'vps:' + id)] : [cb('Kelola VPS', 'vps:' + id)]);
+    if (row.state === 'active' && c.product !== 'rdp' && cloud.apps) rows.push(
+      [cb('🧰 Instal aplikasi (opsional)', 'apps:' + id), cb('Riwayat instalasi', 'appslog:' + id)]);
     if (w) rows.push([cb('Garansi & klaim', 'warranty:' + id)]);
     rows.push(row.paid_at ? [cb('🧾 Unduh struk', 'receipt:' + id), cb('📍 Lacak pesanan', 'timeline:' + id)] :
       [cb('📍 Lacak pesanan', 'timeline:' + id)]);
@@ -207,6 +222,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
     const rdpState = c.product === 'rdp' && row.state === 'active' ? cloud.rdp.status(own(ctx), id)?.state : null;
     const title = '📦 Pesanan ' + productName(c);
     const lines = [
+      ...(row.state === 'pending' ? ['3/4 · Bayar invoice QRIS'] : row.state === 'paid' ? ['4/4 · Konfirmasi VPS'] : []),
       `#${id}`, c.staffProvision && row.state === 'stock_review' ? 'Stok berubah. Periksa akun atau konfigurasi di menu admin.' : descriptions[row.state] || row.state,
       ...(rdpState ? [rdpState === 'ready' ? 'Desktop: pemeriksaan koneksi lulus.' :
         rdpState === 'review' ? 'Desktop: perlu diperiksa admin.' : 'Desktop: menunggu instalasi dan pemeriksaan koneksi.'] : []),
@@ -251,7 +267,9 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
 
   function askHostname(ctx, data) {
     set(ctx, { ...data, step: 'hostname' });
-    return prompt(ctx, 'Masukkan hostname', ['Gunakan huruf kecil, angka, dan tanda hubung (1–32 karakter).']);
+    return prompt(ctx, 'Masukkan hostname', [
+      '2/4 · Nama VPS', 'Gunakan huruf kecil, angka, dan tanda hubung (1–32 karakter).',
+    ]);
   }
 
   function selectOffer(ctx, selection, returnTo) {
@@ -270,8 +288,9 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
   async function staffCatalog(ctx, cloud, product, accountId, pricing = false) {
     const uid = own(ctx);
     const accounts = (await cloud.commerce.staffCatalog(uid, product)).filter(a => !accountId || a.id === accountId);
-    const restart = pricing ? 'pricing' : 'staffcat:' + product;
-    const title = pricing ? '💲 Atur Harga VPS Civo' : product === 'rdp' ? '🖥 Buat RDP Linux · Admin' : '🖥 Buat VPS Civo · Admin';
+    const rdpPricing = pricing && product === 'rdp';
+    const restart = rdpPricing ? 'rdpprice' : pricing ? 'pricing' : 'staffcat:' + product;
+    const title = rdpPricing ? '💲 Atur Harga RDP Linux' : pricing ? '💲 Atur Harga VPS Civo' : product === 'rdp' ? '🖥 Buat RDP Linux · Admin' : '🖥 Buat VPS Civo · Admin';
     if (!accounts.length) return view(ctx, 'Buat layanan admin', ['Tambahkan atau aktifkan akun Civo terlebih dahulu.'],
       [[cb('Tambah Akun API', 'add:s'), cb('Kelola Akun', 'accounts:s')]]);
     const pickOnly = (c, name, lines, items, label, next, previous = restart) => items.length === 1 ?
@@ -308,11 +327,19 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
           }, previous);
           return showNetworks(c);
         };
+        const rdpPrice = (cc, size, img, previous) => {
+          const choice = { accountId: a.id, accountName: a.name, region: v.region, size: size.name, image: img.id, os: imageLabel(img).label };
+          set(cc, { step: 'rdppriceamount', staff: true, choice, returnTo: previous });
+          return prompt(cc, 'Biaya tambahan RDP Linux', [
+            `${a.name} · ${v.region} · ${sizeSpecs(size)} · ${choice.os}`,
+            'Atur harga VPS dasar dulu. Ketik tambahan per 30 hari dalam rupiah, misalnya 20000. Ketik 0 jika tanpa tambahan.',
+          ]);
+        };
         const chooseSizeOS = (cc, size) => chooseOS(cc, 'Pilih OS · ' + v.region, [sizeSpecs(size)],
-          v.images.filter(img => fits(size, img)), (ccc, img, previous) => chooseNetwork(ccc, size, img, previous), showSizes, true);
+          v.images.filter(img => fits(size, img)), (ccc, img, previous) => rdpPricing ? rdpPrice(ccc, size, img, previous) : chooseNetwork(ccc, size, img, previous), showSizes, true);
         const showSizes = cc => menu(cc, title, [`${a.name} · ${v.region}`, pricing ? 'Pilih spesifikasi yang akan ditampilkan di katalog.' :
           'Rp0 di bot. Penggunaan server ditagih oleh Civo.'], sizes, size => `${size.name} · ${sizeSpecs(size)}`,
-        (ccc, size) => pricing ? chooseNetwork(ccc, size) : chooseSizeOS(ccc, size), pricing ? 'admin' : 'staffcloud', true);
+        (ccc, size) => pricing && !rdpPricing ? chooseNetwork(ccc, size) : chooseSizeOS(ccc, size), pricing ? 'admin' : 'staffcloud', true);
         return showSizes(c);
       });
     };
@@ -356,16 +383,23 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
   async function salesScreen(ctx, cloud) {
     const cfg = cloud.configuration;
     const gateway = cfg.gatewayStatus();
+    const owner = await isOwner(ctx);
     const row = (product, label) => [cb((cfg.wanted(product) ? 'Jeda ' : 'Aktifkan ') + label,
       'saleflag:' + product + ':' + (cfg.wanted(product) ? 'off' : 'on'))];
     return view(ctx, '💳 Penjualan Cloud', [
-      `QRIS: ${gateway.ready ? 'Siap · ••••••••' : 'Perlu dikonfigurasi'}`,
+      `QRIS: ${gateway.ready ? gateway.source === 'server' ? 'Siap · dari settings.js' : 'Siap · diatur oleh Owner' : 'Belum tersedia'}`,
       `VPS: ${cfg.canSell('vps') ? 'Aktif' : 'Nonaktif'} · RDP Linux: ${cfg.canSell('rdp') ? 'Aktif' : 'Nonaktif'}`,
       'Jeda penjualan menghentikan invoice baru. Pesanan yang sudah dibayar tetap dapat diproses.',
       ...(!gateway.ready ? ['Owner dapat menyiapkan kunci QRIS ApexID dari menu ini.'] : []),
     ], [
-      ...(await isOwner(ctx) ? [[cb('🔑 ' + (gateway.source ? 'Ganti' : 'Setel') + ' Kunci QRIS', 'gatewaykey')]] : []),
-      row('vps', 'VPS'), row('rdp', 'RDP Linux'), [cb('← API, Token & Cloud', 'admin')],
+      ...(gateway.ready && !(cfg.canSell('vps') && cfg.canSell('rdp')) ?
+        [[cb('✅ Aktifkan VPS + RDP', 'saleflag:all:on')]] : []),
+      ...(owner && !gateway.ready ? [[cb('🔑 Atur QRIS', 'gatewaykey')]] : []),
+      ...(owner && gateway.source === 'telegram' && gateway.defaultReady ?
+        [[cb('Gunakan QRIS dari settings.js', 'gatewaydefault'), cb('Ganti QRIS', 'gatewaykey')]] : []),
+      row('vps', 'VPS'), row('rdp', 'RDP Linux'),
+      ...(gateway.ready ? [[cb('Uji koneksi QRIS', 'gatewaytest')]] : []),
+      [cb('← API, Token & Cloud', 'admin')],
     ]);
   }
 
@@ -374,21 +408,67 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
       returnTo: returnTo || `${selection.product === 'rdp' ? 'rdpcatalog' : 'catalog'}:${selection.tier}:${selection.days}` });
     const rows = purchaseOpen ? [[cb('Lanjut beli', 'buyoffer:' + s.nonce), cb('♡ Simpan favorit', 'saveoffer:' + s.nonce)]] :
       [[cb('♡ Simpan favorit', 'saveoffer:' + s.nonce)]];
-    return view(ctx, 'Konfigurasi ' + productName(selection), [
-      `${selection.provider.toUpperCase()} · ${selection.region} · ${imageLabel(selection).label}`,
-      `${specs(selection)} · ${selection.days} hari`,
-      `${selection.tier} · ${money(selection.amount)} sebelum biaya QRIS`,
+    return view(ctx, '🛒 Ringkasan paket · ' + productName(selection), [
+      '2/4 · Konfigurasi',
+      `Paket: ${selection.tier} · ${selection.days} hari`,
+      `Spesifikasi: ${specs(selection)}`,
+      `Lokasi: ${selection.provider.toUpperCase()} · ${selection.region}`,
+      `OS: ${imageLabel(selection).label}`,
+      `Garansi: ${TIERS[selection.tier].days} hari · ${TIERS[selection.tier].replacements}× penggantian`,
+      '',
+      `Subtotal: ${money(selection.amount)} · biaya QRIS tampil di invoice`,
       ...(!purchaseOpen ? ['Pembelian belum dibuka. Harga dapat dilihat.'] : []),
       ...(selection.product === 'rdp' ? ['Desktop Ubuntu + Xfce melalui terowongan SSH.'] : []),
       ...(selection.product !== 'rdp' ? [selection.sshKey ? 'Akses memakai kunci SSH yang dikonfigurasi untuk paket ini.' :
         'Civo membuat password awal acak dan bot mengirim akses saat VPS siap.'] : []),
-    ], [...rows, [cb('Kembali', backAction(s))]]);
+    ], [...rows, [cb('← Ubah paket atau OS', backAction(s))]], { compact: true });
+  }
+
+  async function waitForCatalog(ctx, cloud, params, mode, pageNumber) {
+    const uid = own(ctx);
+    const stop = new AbortController();
+    const job = { stop, loading: null, anchor: ctx.callbackQuery?.message?.message_id };
+    catalogLoads.set(uid, job);
+    const cancelled = new Promise(resolve => stop.signal.addEventListener('abort', () => resolve({ cancelled: true }), { once: true }));
+    const { tier, days, product = 'vps' } = params;
+    // Inventory reads can finish and warm the shared cache after the UI deadline.
+    const fetch = Promise.resolve().then(() =>
+      cloud.commerce.catalog(tier, days, false, product, false, { showPaused: true })
+    ).then(value => ({ value }), () => ({ unavailable: true }));
+    let loadingTimer, deadlineTimer;
+    const delay = new Promise(resolve => { loadingTimer = setTimeout(() => resolve(null), catalogLoadingMs); });
+    const deadline = new Promise(resolve => { deadlineTimer = setTimeout(() => resolve({ slow: true }), catalogWaitMs); });
+    try {
+      let result = await Promise.race([fetch, delay, deadline, cancelled]);
+      if (stop.signal.aborted) return null;
+      if (!result) {
+        job.loading = view(ctx, '⏳ Memuat katalog VPS', ['Sedang memeriksa harga dan stok dari Civo.'],
+          [[cb('Batalkan', 'home')]]).then(() => null, error => ({ error }));
+        // Keep edits in order, but never wait for the provider after the user goes back.
+        result = await Promise.race([fetch, deadline, cancelled]);
+        const failed = await job.loading;
+        if (failed && !stop.signal.aborted) throw failed.error;
+      }
+      if (result.cancelled || stop.signal.aborted) return null;
+      if (result.value) return result.value;
+      const retry = set(ctx, { step: 'catalogRetry', params, mode, pageNumber });
+      await view(ctx, '☁️ Katalog VPS belum tersedia', [
+        result.slow ? 'Civo belum selesai mengirim data stok. Coba lagi sebentar lagi.' :
+          'Katalog tidak bisa dimuat saat ini. Coba lagi atau hubungi admin jika masih berulang.',
+      ], [[cb('🔄 Coba lagi', 'catalogretry:' + retry.nonce)], [cb('← Cloud Store', 'home')]]);
+      return null;
+    } finally {
+      clearTimeout(loadingTimer);
+      clearTimeout(deadlineTimer);
+      if (catalogLoads.get(uid) === job) catalogLoads.delete(uid);
+    }
   }
 
   async function browseOffers(ctx, cloud, params, mode = 'browse', pageNumber = 0) {
     const { tier, days, query = '', sort = 'price', product = 'vps', memory = 0, region = '' } = params;
     const prefix = product === 'rdp' ? 'rdpcatalog:' : 'catalog:';
-    const found = await cloud.commerce.catalog(tier, days, false, product, false, { showPaused: true });
+    const found = await waitForCatalog(ctx, cloud, params, mode, pageNumber);
+    if (!found) return;
     const groups = new Map();
     const within = o => (!memory || o.ram === memory) && (!region || o.region === region);
     const priced = found.items.filter(within);
@@ -398,7 +478,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
       groups.get(key).images.push(offer);
     }
     const offers = [...groups.values()];
-    const describeOffer = (v, i) => `${i}. ${money(v.amount)} / ${v.days} hari · ${specs(v)}\n    Civo ${v.region} · ${v.images.length === 1 ? v.os.slice(0, 65) : v.images.length + ' pilihan OS'} · ${stockText(v)}`;
+    const describeOffer = (v, i) => `${i}. ${money(v.amount)} / ${v.days} hari · ${specs(v)}\n    Civo ${v.region} · ${v.images.length === 1 ? String(v.os).slice(0, 65) : v.images.length + ' pilihan OS'} · ${stockText(v)}`;
     let s;
     const goBack = c => browseOffers(c, cloud, params, 'browse', s?.page ?? pageNumber);
     const pick = (c, v) => {
@@ -428,12 +508,13 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
       .map(v => [JSON.stringify([v.region,v.size]),v])).values()];
     s = set(ctx, {
       step: 'picker', items: offers, title: product === 'rdp' ? '🖥 Paket RDP Linux' : '☁️ Paket VPS Civo',
-      intro: [`${tier} · ${days} hari · ${sorts[sort]}`,
+      intro: [`1/4 · Pilih paket · ${tier} · ${days} hari · ${sorts[sort]}`,
         `Garansi ${TIERS[tier].days} hari · ${TIERS[tier].replacements}× replacement`, query ? `Pencarian: ${query}` : '',
         [region ? 'Region: ' + region : '', memory ? `RAM: ${ram(memory)}` : ''].filter(Boolean).join(' · '),
         offers.length ? `${offers.length} paket · harga sebelum biaya QRIS` :
           query ? 'Tidak ada paket yang cocok dengan pencarian.' : 'Belum ada paket dengan harga dan stok yang bisa ditampilkan.',
         found.disabled ? 'Pembelian belum dibuka.' : '',
+        found.status?.some(v => v.state === 'PROVIDER ERROR') ? 'Stok sebagian akun belum bisa diperiksa di Civo.' : '',
         !query && unpriced.length ? `${unpriced.length} ukuran lain terdeteksi dari Civo. Harga belum tersedia.` : '',
         offers.some(o => o.entryPromo) ? 'Promo 1 GB / 1 core berlaku untuk 30 hari.' : ''].filter(Boolean),
       format: v => `${money(v.amount)} · ${v.cpu} core · ${ram(v.ram)} RAM · ${v.storage} GB · ${v.region}`,
@@ -513,22 +594,25 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
     const data = ctx.callbackQuery?.data;
     if (!data?.startsWith('ec:')) return false;
     if (ctx.chat?.type !== 'private' || !ctx.from) {
-      await ctx.answerCbQuery('Buka chat pribadi dengan bot.');
+      await acknowledge(ctx, 'Buka chat pribadi dengan bot.');
       return true;
     }
     const uid = own(ctx);
-    if (busy.has(uid)) { await ctx.answerCbQuery('Operasi masih berjalan.'); return true; }
-    busy.add(uid);
+    const [, action, arg, id] = data.split(':');
+    let cancelledLoad;
+    if (busy.has(uid)) {
+      const load = catalogLoads.get(uid);
+      const openFromNewerMenu = ctx.callbackQuery.message?.message_id > load?.anchor && ['tiers','catalog','rdpcatalog'].includes(action);
+      if (load && !load.stop.signal.aborted && (['home','cancel','desktop'].includes(action) || openFromNewerMenu)) {
+        load.stop.abort();
+        cancelledLoad = load.loading;
+      } else { await acknowledge(ctx, 'Operasi masih berjalan.'); return true; }
+    }
+    const end = begin(uid);
     try {
-      await ctx.answerCbQuery();
-      const [, action, arg, id] = data.split(':');
-      const staff = await isStaff(ctx);
-      const s = getSession(uid);
-      const needStaff = () => { if (!staff) throw new Error('Akses khusus admin.'); };
-      const initialize = ['admin', 'staffcloud', 'staffcat'].includes(action);
-      if (initialize) needStaff();
-      const cloud = getSystem({ initialize });
-      if (['cancel', 'home', 'admin'].includes(action)) sessions.delete(uid);
+      void acknowledge(ctx);
+      if (cancelledLoad) await cancelledLoad;
+      if (['cancel', 'home', 'desktop', 'admin'].includes(action)) sessions.delete(uid);
       if (action === 'home' || action === 'cancel') {
         await view(ctx, '☁️ APXID ENTERPRISE CLOUD', ['Pilih layanan cloud untuk melanjutkan.'], [
           [cb('🖥 VPS Cloud', 'tiers'), cb('🌐 Domain & DNS', 'dns')],
@@ -538,9 +622,11 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
           [cb('🎮 Game Panel', 'panel'), { text: '💎 Premium', callback_data: 'store_premium' }],
           [cb('☁️ Layanan Cloud', 'services'), cb('📣 Pengumuman', 'announcements')],
           [cb('🎫 Pusat Bantuan', 'helpdesk'), cb('🔔 Notifikasi Saya', 'notify')],
-          ...(!cloud ? [[{ text: 'Kontak admin', callback_data: 'menu_contact' }]] : []),
+          [{ text: 'Kontak admin', callback_data: 'menu_contact' }],
         ]);
-      } else if (action === 'desktop') {
+        return true;
+      }
+      if (action === 'desktop') {
         await view(ctx, '🖥 APXID Desktop & RDP', [
           'Linux Xfce: desktop bergaya Windows yang berjalan langsung di VPS tanpa KVM bersarang.',
           'Windows asli: pilih edisi untuk dipasang pada VPS sendiri yang mendukung KVM.',
@@ -548,7 +634,15 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
           [cb('🐧 RDP Linux', 'rdp'), { text: '🪟 Desktop Windows Asli', callback_data: 'store_windows_private' }],
           [{ text: 'Instalasi Windows Saya', callback_data: 'win_history' }],
         ]);
-      } else if (!cloud) {
+        return true;
+      }
+      const staff = await isStaff(ctx);
+      const s = getSession(uid);
+      const needStaff = () => { if (!staff) throw new Error('Akses khusus admin.'); };
+      const initialize = ['admin', 'staffcloud', 'staffcat'].includes(action);
+      if (initialize) needStaff();
+      const cloud = getSystem({ initialize });
+      if (!cloud) {
         await view(ctx, '☁️ APXID ENTERPRISE CLOUD', [staff ?
           'Buka Panel Admin → Settings → API, Token & Cloud untuk menyiapkan akun.' :
           'Cloud belum aktif. Jika Anda admin, ketik /start dan periksa apakah peran Anda Admin atau Owner.'],
@@ -597,15 +691,20 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
           [cb('🎫 Antrean Bantuan', 'tkqueue:unassigned'), cb('📣 Kelola Pengumuman', 'annmanage')],
           [adminSettings],
         ]);
-      } else if (['salesconfig', 'saleflag', 'gatewaykey', 'linodelimit'].includes(action)) {
+      } else if (['salesconfig', 'saleflag', 'gatewaykey', 'gatewaydefault', 'gatewaytest', 'linodelimit'].includes(action)) {
         needStaff();
         if (action === 'salesconfig') {
           sessions.delete(uid);
           await salesScreen(ctx, cloud);
         } else if (action === 'saleflag') {
-          if (!['vps','rdp'].includes(arg) || !['on','off'].includes(id)) throw new Error('Pilihan penjualan tidak valid.');
+          if (!['vps','rdp','all'].includes(arg) || !['on','off'].includes(id)) throw new Error('Pilihan penjualan tidak valid.');
           const enabled = id === 'on';
-          const label = arg === 'vps' ? 'VPS' : 'RDP Linux';
+          if (arg === 'all' && enabled) {
+            await cloud.configuration.setSale(uid, 'all', true);
+            await salesScreen(ctx, cloud);
+            return true;
+          }
+          const label = arg === 'all' ? 'VPS + RDP' : arg === 'vps' ? 'VPS' : 'RDP Linux';
           await confirm(ctx, (enabled ? 'Aktifkan ' : 'Jeda ') + label, [
             ...(arg === 'vps' && !enabled ? ['Ini juga menjeda penjualan RDP Linux.'] : []),
             enabled ? 'Katalog yang memiliki harga dan stok akan menerima pesanan baru.' : 'Invoice baru dihentikan.',
@@ -613,6 +712,16 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
             await cloud.configuration.setSale(uid, arg, enabled);
             return salesScreen(c, cloud);
           }, 'salesconfig', true);
+        } else if (action === 'gatewaytest') {
+          const ok = await cloud.configuration.checkGateway(uid);
+          await view(ctx, ok ? '✅ QRIS terhubung' : '⚠️ QRIS belum dapat diverifikasi', [
+            ok ? 'Gateway menerima kredensial saat diuji. Tidak ada invoice yang dibuat.' :
+              'Gateway tidak mengonfirmasi token. Periksa pengaturan ApexID atau coba lagi.',
+          ], [[cb('← Penjualan Cloud', 'salesconfig')]]);
+        } else if (action === 'gatewaydefault') {
+          if (!await isOwner(ctx)) throw new Error('Akses khusus Owner untuk kunci QRIS.');
+          await confirm(ctx, 'Pakai QRIS dari settings.js?', ['Sumber QRIS hanya dapat diganti setelah semua invoice lama selesai.'],
+            async c => { await cloud.configuration.useDefaultGateway(uid); return salesScreen(c, cloud); }, 'salesconfig', true);
         } else if (action === 'gatewaykey') {
           if (!await isOwner(ctx)) throw new Error('Akses khusus Owner untuk kunci QRIS.');
           set(ctx, { step: 'gateway-token', staff: true });
@@ -631,6 +740,9 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
           [{ text: '🪟 Instal Windows', callback_data: 'store_windows_private' }, { text: '🎮 Game Panel', callback_data: 'store_nodes' }],
           [cb('← Admin Cloud', 'admin')],
         ]);
+      } else if (action === 'rdpprice') {
+        needStaff();
+        await staffCatalog(ctx, cloud, 'rdp', arg, true);
       } else if (action === 'staffcat') {
         await staffCatalog(ctx, cloud, arg, id);
       } else if (action === 'catcheck') {
@@ -638,8 +750,16 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
         await catalogStatus(ctx, cloud);
       } else if (action === 'dns') {
         await card(ctx, cloud, 'dns', '🌐 DOMAIN & DNS CENTER', ['Kelola DNS zona yang diotorisasi oleh token Anda.'], [
+          [cb('🔗 Hubungkan Cloudflare pakai Zone ID', 'cfzone')],
+          [cb('➕ Buat subdomain Cloudflare', 'cfquick')],
           [cb('Akun DNS Saya', 'accounts:u'), cb('Tambah Akun DNS', 'add:u')],
         ]);
+      } else if (appActions.has(action)) {
+        sessions.delete(uid);
+        await toolsUI.apps(ctx, cloud, { action, arg, id, needStaff });
+      } else if (dnsActions.has(action)) {
+        if (action !== 'cfm') sessions.delete(uid);
+        await toolsUI.dns(ctx, cloud, { action, arg, id, s, needStaff });
       } else if (['accounts', 'add', 'acc', 'health', 'rotate', 'rename', 'toggle', 'delete', 'zones'].includes(action)) {
         if (!['s', 'u'].includes(arg)) throw new Error('Menu tidak valid.');
         if (arg === 's') needStaff();
@@ -753,7 +873,8 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
         if (action === 'pricing') {
           if (arg) await staffCatalog(ctx, cloud, 'vps', arg, true);
           else await view(ctx, '💲 Atur Harga VPS Civo', ['Pilih akun, region, dan spesifikasi dari inventaris Civo. Lalu masukkan modal serta harga jual.'], [
-            [cb('Pilih paket VPS', 'pricepick'), cb('Cek Katalog', 'catcheck')],
+            [cb('Pilih paket VPS', 'pricepick'), cb('Atur harga RDP', 'rdpprice')],
+            [cb('Cek Katalog', 'catcheck')],
             [cb('Pengaturan lanjutan (JSON)', 'pricejson')],
           ]);
         }
@@ -853,7 +974,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
         await card(ctx, cloud, 'rdp', '🖥 DESKTOP RDP LINUX', [
           'Ubuntu 24.04 + Xfce dengan menu aplikasi dan taskbar di bawah. Tanpa KVM bersarang.',
           'Desktop Linux via terowongan SSH dan klien Remote Desktop.',
-          'Pilih tier untuk mengecek paket RDP yang bisa dibuat.',
+          'Lihat harga, RAM, CPU, dan region dari katalog sebelum membeli.',
         ], [[cb('Lihat harga & spesifikasi', 'rdpcatalog:SUBSLOW:30')], [cb('Desktop & RDP', 'desktop')]]);
       } else if (action === 'rdptier' && Object.hasOwn(TIERS, arg)) {
         await view(ctx, `🖥 RDP Linux · ${arg}`, ['Pilih masa layanan.'], DURATIONS.map(days =>
@@ -870,6 +991,9 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
         await browseOffers(ctx, cloud, { tier: arg, days: Number(id), product });
       } else if (['browse','rdpbrowse'].includes(action) && Object.hasOwn(TIERS, arg) && DURATIONS.includes(Number(id))) {
         await browseOffers(ctx, cloud, { tier: arg, days: Number(id), product: action === 'rdpbrowse' ? 'rdp' : 'vps' });
+      } else if (action === 'catalogretry') {
+        if (!s || s.step !== 'catalogRetry' || s.nonce !== arg) throw new Error('Menu kedaluwarsa. Buka kembali.');
+        await browseOffers(ctx, cloud, s.params, s.mode, s.pageNumber);
       } else if (['find','clearfind','sort','compare','applysort','ramfilter','regionfilter','unpriced'].includes(action)) {
         if (!s?.params || s.nonce !== arg) throw new Error('Menu kedaluwarsa. Buka kembali.');
         const params = s.params;
@@ -990,7 +1114,8 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
         ], [
           [cb('Nyalakan', 'power:start:' + arg), cb('Matikan', 'power:stop:' + arg), cb('Reboot', 'power:reboot:' + arg)],
           [cb('Snapshot', 'power:snapshots:' + arg), cb('Ubah tag', 'power:tags:' + arg)],
-          ...(v.publicIp ? [[cb('Hubungkan domain', 'vpsdns:' + arg)]] : []),
+          ...(v.publicIp ? [[cb('Cloudflare · gunakan IP VPS', 'cfvps:' + arg), cb('DNS lain', 'vpsdns:' + arg)]] : []),
+          ...(!desktop && cloud.apps ? [[cb('🧰 Instal aplikasi', 'apps:' + arg), cb('Riwayat instalasi', 'appslog:' + arg)]] : []),
           [desktop ? cb('Akses Desktop RDP', 'rdpaccess:' + arg) : cb('Lihat akses VPS', 'secret:' + arg),
             cb('Hapus VPS', 'power:delete:' + arg)],
           [cb('Ubah nama VPS', 'svcalias:' + arg), cb('Unduh profil VPS', 'svcexport:' + arg)],
@@ -1069,7 +1194,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
       }
     } catch (err) {
       await view(ctx, '⚠️ Permintaan belum selesai', [message(err)]);
-    } finally { busy.delete(uid); }
+    } finally { end(); }
     return true;
   }
 
@@ -1081,7 +1206,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
     }
     // Local input errors are written in Indonesian. Never relay remote response or Telegram errors.
     const m = err?.message;
-    if (typeof m === 'string' && /^(Akun |Akses |Provider |Pesanan |Klaim |Menu |Nama |Record |Target |Jenis |Zone |TTL |Prioritas |Harga[: ]|Aturan |Tier |Hostname:|Isi alasan|Stok |VPS |Selesaikan |Penjualan[: ]|Tindakan |Pilihan |Tiket[ :]|Balasan:|Pengumuman[ :]|RDP[ :]|Kunci SSH:|Token QRIS |Token API tidak valid)/.test(m)) {
+    if (typeof m === 'string' && /^(Akun |Akses |Provider |Pesanan |Klaim |Menu |Nama |Record |Target |Jenis |Zone |TTL |Prioritas |Harga[: ]|Aturan |Tier |Hostname:|Isi alasan|Stok |VPS |Selesaikan |Aplikasi[ :]|Penjualan[: ]|Tindakan |Pilihan |Tiket[ :]|Balasan:|Pengumuman[ :]|RDP[ :]|Kunci SSH:|Token QRIS |Token API tidak valid)/.test(m)) {
       return m.slice(0, 250);
     }
     return 'Tidak dapat menyelesaikan permintaan. Coba buka ulang atau hubungi support.';
@@ -1089,10 +1214,12 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
 
   async function scrubToken(ctx, next) {
     const s = ctx.from && getSession(own(ctx));
-    if (ctx.chat?.type === 'private' && ['token','gateway-token'].includes(s?.step) && typeof ctx.message?.text === 'string' &&
-        ctx.message.text.trim() !== '/cancel') {
-      try { await ctx.deleteMessage(); }
-      catch { (ctx.state ||= {}).cloudTokenDeleteFailed = true; }
+    if (ctx.chat?.type === 'private' && sensitiveSteps.has(s?.step) && typeof ctx.message?.text === 'string') {
+      (ctx.state ||= {}).cloudSecretInput = true;
+      if (ctx.message.text.trim() !== '/cancel') {
+        try { await ctx.deleteMessage(); }
+        catch { ctx.state.cloudTokenDeleteFailed = true; }
+      }
     }
     return next();
   }
@@ -1101,11 +1228,11 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
     if (ctx.chat?.type !== 'private' || !ctx.from || typeof ctx.message?.text !== 'string') return false;
     const uid = own(ctx);
     const s = getSession(uid);
-    if (!s || ['picker','confirm','zoneMenu','recordMenu','claimMenu'].includes(s.step)) return false;
-    const value = ctx.message.text.trim();
-    if (!['token','gateway-token'].includes(s.step) && value.startsWith('/') && value !== '/cancel') return false;
+    if (!s || ['picker','confirm','zoneMenu','recordMenu','claimMenu','catalogRetry','cf-mode'].includes(s.step)) return false;
+    const value = s.step === 'app-pass' && ctx.message.text.trim() !== '/cancel' ? ctx.message.text : ctx.message.text.trim();
+    if (!sensitiveSteps.has(s.step) && value.startsWith('/') && value !== '/cancel') return false;
     if (busy.has(uid)) return true;
-    busy.add(uid);
+    const end = begin(uid);
     try {
       if (value === '/cancel') { sessions.delete(uid); await view(ctx, 'Dibatalkan', ['Input dihapus.']); return true; }
       if (s.staff && !await isStaff(ctx)) {
@@ -1114,7 +1241,9 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
       }
       const cloud = getSystem();
       if (!cloud) throw new Error('Modul cloud tidak aktif.');
-      if (ticketSteps.has(s.step)) {
+      if (toolSteps.has(s.step)) {
+        await toolsUI.text(ctx, cloud, s, value, () => sessions.delete(uid));
+      } else if (ticketSteps.has(s.step)) {
         await careUI.text(ctx, cloud, s, value, () => sessions.delete(uid));
       } else if (s.step === 'findtext') {
         if (!value || Array.from(value).length > 64) throw new Error('Pilihan pencarian maksimal 64 karakter.');
@@ -1181,6 +1310,17 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
           [[cb('Lihat katalog pelanggan', 'tiers'), cb('Cek Katalog', 'catcheck')],
             [cb('Atur paket lain', 'pricepick'), cb('Penjualan & QRIS', 'salesconfig')]]);
         }, c => pricePrompt(c, s.choice, s.mode, s.returnTo), true);
+      } else if (s.step === 'rdppriceamount') {
+        if (!/^\d{1,12}$/.test(value)) throw new Error('Harga: masukkan tambahan 30 hari dalam rupiah.');
+        const draft = await cloud.commerce.rdpPriceDraft(uid, s.choice, Number(value));
+        await confirm(ctx, 'Konfirmasi harga RDP Linux', [
+          s.choice.os + ' · ' + s.choice.region, 'Tambahan per 30 hari: ' + money(Number(value)),
+          ...Object.entries(draft.amounts).map(([tier, amount]) => tier + ': ' + money(amount) + ' / 30 hari'),
+        ], async c => {
+          await cloud.commerce.savePriceDraft(uid, draft);
+          return view(c, '✅ Harga RDP disimpan', ['Harga VPS dasar tetap sama. Paket RDP tampil jika stok dan image tersedia.'],
+            [[cb('Lihat katalog RDP', 'rdpcatalog:SUBSLOW:30'), cb('Atur paket lain', 'rdpprice')]]);
+        }, s.returnTo, true);
       } else if (s.step === 'pricing') {
         const { accountId, region, size, ...rule } = JSON.parse(value);
         const fields = ['monthlyUsd','fx','monthlyCostIdr','basePrice','margin','regionAdjustment','operations','minimum','promo','network','firewall','multiplier','sshKey','rdpImage','rdpSurcharge'];
@@ -1270,7 +1410,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now } = {}) {
       }
     } catch (err) {
       await view(ctx, '⚠️ Input belum disimpan', [message(err)], [[cb('Batalkan', 'cancel')]]);
-    } finally { busy.delete(uid); }
+    } finally { end(); }
     return true;
   }
 

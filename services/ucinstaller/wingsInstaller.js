@@ -25,6 +25,7 @@ const sshOf = (p) => ({
   privateKey: p.auth === 'key' ? p.sshSecret : undefined,
   passphrase: p.auth === 'key' && p.sshPassphrase ? p.sshPassphrase : undefined,
   trustFp: p.trustFp,
+  ...(p.hostFingerprint && { hostFingerprint: p.hostFingerprint }),
 });
 
 async function connectWithRetry(p) {

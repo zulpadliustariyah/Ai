@@ -25,11 +25,11 @@ function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, 
 
   async function setSale(actor, product, enabled) {
     if (!await isAdmin(actor)) throw new Error('Akses khusus Admin atau Owner.');
-    if (!Object.hasOwn(saleKey, product) || typeof enabled !== 'boolean') throw new Error('Pilihan penjualan tidak valid.');
+    if (!(product === 'all' || Object.hasOwn(saleKey, product)) || typeof enabled !== 'boolean') throw new Error('Pilihan penjualan tidak valid.');
     store.tx(() => {
       if (enabled && (!gatewayAvailable() || !apiKey())) throw new Error('Penjualan: siapkan koneksi QRIS terlebih dahulu.');
       if (enabled && product === 'rdp' && !wanted('vps')) throw new Error('Penjualan: aktifkan VPS terlebih dahulu.');
-      write(saleKey[product], String(enabled));
+      for (const key of product === 'all' ? Object.values(saleKey) : [saleKey[product]]) write(key, String(enabled));
       if (product === 'vps' && !enabled) write(saleKey.rdp, 'false');
       audit(actor, 'cloud.sales.' + product, enabled ? 'enabled' : 'disabled');
     });
@@ -58,6 +58,24 @@ function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, 
     });
   }
 
+  async function checkGateway(actor) {
+    if (!await isAdmin(actor)) throw new Error('Akses khusus Admin atau Owner.');
+    const key = apiKey();
+    const connected = Boolean(gatewayAvailable() && key && await probeKey(key));
+    audit(actor, 'cloud.qris.key_test', 'apexid', connected ? 'ok' : 'FAILED');
+    return connected;
+  }
+
+  async function useDefaultGateway(actor) {
+    if (!await isOwner(actor)) throw new Error('Akses khusus Owner untuk kunci QRIS.');
+    store.tx(() => {
+      if (!defaults.apiKey || !gatewayAvailable()) throw new Error('Penjualan: QRIS bawaan belum tersedia.');
+      if (paymentOpen()) throw new Error('Pesanan QRIS belum selesai. Selesaikan invoice sebelum mengganti sumber QRIS.');
+      store.run('DELETE FROM cloud_settings WHERE name=?', keyName);
+      audit(actor, 'cloud.qris.default_restored', 'apexid');
+    });
+  }
+
   async function setLinodeLimit(actor, limit) {
     if (!await isAdmin(actor)) throw new Error('Akses khusus Admin atau Owner.');
     if (limit !== '' && (!/^\d{1,6}(?:\.\d{1,2})?$/.test(limit) || Number(limit) <= 0)) {
@@ -70,8 +88,9 @@ function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, 
   }
 
   return {
-    canSell, wanted, apiKey, setSale, prepareGatewayKey, saveGatewayKey, linodeLimit, setLinodeLimit,
+    canSell, wanted, apiKey, setSale, checkGateway, prepareGatewayKey, saveGatewayKey, useDefaultGateway, linodeLimit, setLinodeLimit,
     gatewayStatus: () => ({ ready: ready(),
+      defaultReady: gatewayAvailable() && Boolean(defaults.apiKey),
       source: storedKey() ? 'telegram' : defaults.apiKey ? 'server' : null }),
   };
 }

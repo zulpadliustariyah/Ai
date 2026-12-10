@@ -10,6 +10,7 @@ const { createCommerce } = require('./commerce');
 const { createDNS } = require('./dns');
 const { createExperience } = require('./experience');
 const { createCare } = require('./care');
+const { createApps } = require('./apps');
 const { createRdp } = require('./rdp');
 const { CloudSetupError, resolveCredentialKey, ensureSQLite } = require('./setup');
 const { createConfiguration } = require('./configuration');
@@ -35,7 +36,7 @@ function system({ initialize = false } = {}) {
     probeKey: apexid.probeCloudKey,
     gatewayAvailable: () => settings.payment.enabled && settings.payment.baseUrl.startsWith('https://'),
     defaults: { vps: process.env.CLOUD_QRIS_SALES === 'true', rdp: process.env.CLOUD_RDP_SALES === 'true',
-      apiKey: process.env.APEXID_API_KEY },
+      apiKey: settings.payment.apiKey },
   });
   const gateway = {
     createQris: options => apexid.createQris({ ...options, apiKey: configuration.apiKey() }),
@@ -47,6 +48,7 @@ function system({ initialize = false } = {}) {
     limits: { min: settings.payment.qrisMin, max: settings.payment.qrisMax },
   });
   current = { accounts, commerce, configuration, rdp, dns: createDNS(accounts), experience: createExperience({ store, commerce }),
+    apps: createApps({ store, commerce, audit: accounts.audit }),
     care: createCare({ store, vault: keys, accounts, commerce, isAdmin: legacy.isAdmin }),
     logs: (prefix = '', subject = null) => subject ?
       store.all('SELECT * FROM audit_logs WHERE action LIKE ? AND subject=? ORDER BY id DESC LIMIT 15', prefix + '%', subject) :

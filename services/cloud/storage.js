@@ -157,6 +157,16 @@ const migrations = [`
     checked_at INTEGER, first_fault_at INTEGER, next_at INTEGER
   );
   CREATE INDEX warranty_check_due ON warranty_checks(next_at) WHERE next_at IS NOT NULL;
+`, `
+  CREATE TABLE cloud_app_jobs (
+    id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id),
+    provider_id TEXT NOT NULL, app TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','running','ready','rejected','review','released')),
+    stage TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, result TEXT
+  );
+  CREATE INDEX cloud_app_history ON cloud_app_jobs(order_id, created_at DESC);
+  CREATE UNIQUE INDEX cloud_app_active ON cloud_app_jobs(order_id)
+    WHERE state IN ('queued','running','review');
 `];
 
 function parseKey(value) {
@@ -237,4 +247,7 @@ function openStorage(filename) {
   };
 }
 
-module.exports = { openStorage, vault };
+const locksApp = (store, id) => Boolean(store.get(`SELECT 1 FROM cloud_app_jobs WHERE order_id=?
+  AND state IN ('queued','running','review') LIMIT 1`, id));
+
+module.exports = { locksApp, openStorage, vault };

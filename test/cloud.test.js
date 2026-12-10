@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { Telegraf } = require('telegraf');
 const { randomBytes, randomUUID } = require('node:crypto');
 const { openStorage, vault } = require('../services/cloud/storage');
 const { adapterFor } = require('../services/cloud/providers');
@@ -17,6 +18,7 @@ const { createUI } = require('../commands/cloud');
 const { createPanel } = require('../commands/cloud-panel');
 const { resolveCredentialKey } = require('../services/cloud/setup');
 const { createExperience, matchOffers, csvCell } = require('../services/cloud/experience');
+const { createApps } = require('../services/cloud/apps');
 const { createCare } = require('../services/cloud/care');
 const { buyerKey, makeBootstrap, createRdp, publicIPv4, probeRdp } = require('../services/cloud/rdp');
 const { utils, Server: SSHServer, Client: SSHClient } = require('ssh2');
@@ -29,6 +31,7 @@ let sqliteReady = false;
 try { sqliteReady = Boolean(require('node:sqlite').DatabaseSync); } catch { /* legacy Node runtime */ }
 const sqliteTest = sqliteReady ? test : test.skip;
 
+const scopedZone = 'a'.repeat(32);
 const rule = { monthlyUsd: 6, fx: 16_000, margin: 10, regionAdjustment: 0, operations: 2000,
   minimum: 0, promo: 0, network: 'net-a', firewall: 'fw-a' };
 
@@ -68,7 +71,11 @@ async function fixture(t) {
     }
     else if (p === '/client/v4/user/tokens/verify') data = { success: true, result: { status: 'active' } };
     else if (p === '/client/v4/zones') data = { success: true, result: [{ id: 'z1', name: 'example.test' }], result_info: { total_pages: 1 } };
-    else if (p.startsWith('/client/v4/zones/z1/dns_records')) {
+    else if (p === '/client/v4/zones/' + scopedZone) {
+      (state.zoneChecks ||= []).push(req.headers.authorization);
+      data = { success: true, result: { id: scopedZone, name: 'scoped.example.test' } };
+    }
+    else if (p.startsWith('/client/v4/zones/z1/dns_records') || p.startsWith('/client/v4/zones/' + scopedZone + '/dns_records')) {
       if (req.method === 'GET') data = { success: true, result: state.records, result_info: { total_pages: 1 } };
       else {
         state.records.push({ id: 'r1', ...input });
@@ -385,6 +392,117 @@ test('text input and callbacks update one Cloud panel, with replacement only for
   tg.editMessageText = async () => { throw new Error('Telegram timeout'); };
   await panel.text(ctx,'Coba lagi',{});
   assert.equal(calls.length,6);
+});
+
+test('Cloud callbacks open from the newest Telegram home photo even after an expired acknowledgement or stale edit', async t => {
+  const calls = [];
+  let messageId = 30;
+  const server = http.createServer(async (req,res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    const method = req.url.split('/').at(-1);
+    calls.push({ method, body });
+    const error = method === 'answerCallbackQuery' && body.callback_query_id === 'expired' ?
+      'Bad Request: query is too old and response timeout expired or query ID is invalid' :
+      method === 'editMessageText' && body.message_id === 30 ? 'Bad Request: MESSAGE_ID_INVALID' : null;
+    const result = method === 'sendMessage' || method === 'editMessageText' ?
+      { message_id: body.message_id || messageId++, text:body.text } : true;
+    res.setHeader('content-type','application/json');
+    if (error) res.statusCode = 400;
+    res.end(JSON.stringify(error ? { ok:false, error_code:400, description:error } : { ok:true, result }));
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  let configured = true;
+  const ui = createUI({ getSystem: () => {
+    if (!configured) throw new Error('Fixture: old cloud DB unavailable');
+    return { commerce: { catalog: async () => ({ items:[], status:[], disabled:false }) } };
+  }, db:{ isAdmin:async()=>false } });
+  const bot = new Telegraf('1:fixture',{ telegram:{ apiRoot:'http://127.0.0.1:'+server.address().port } });
+  bot.botInfo = { id:1, is_bot:true, first_name:'APXID', username:'fixture_bot' };
+  bot.on('callback_query', ui.callback);
+  const callback = (id,data,message,queryId) => bot.handleUpdate({
+    update_id:id, callback_query:{ id:queryId || 'query'+id, data, chat_instance:'fixture',
+      from:{ id:7,is_bot:false,first_name:'Buyer' },
+      message:{ chat:{ id:7,type:'private',first_name:'Buyer' }, date:Math.floor(Date.now()/1000), ...message },
+    },
+  });
+
+  await callback(1,'ec:home',{ message_id:10, text:'Toko' });
+  assert(calls.some(({ method,body }) => method === 'editMessageText' && body.message_id === 10));
+  await callback(2,'ec:tiers',{ message_id:20, photo:[{ file_id:'fixture-id' }], caption:'🔥 APXID · Cloud Control' },'expired');
+  assert(calls.some(({ method,body }) => method === 'answerCallbackQuery' && body.callback_query_id === 'expired'));
+  assert(calls.some(({ method,body }) => method === 'sendMessage' && /Paket VPS Civo/.test(body.text)));
+  assert.deepEqual(calls.filter(c => c.method === 'deleteMessage').map(c => c.body.message_id),[10,20]);
+
+  configured=false;
+  await callback(3,'ec:home',{ message_id:30, text:'Paket VPS Civo' });
+  assert(calls.some(({ method,body }) => method === 'editMessageText' && body.message_id === 30));
+  assert(calls.some(({ method,body }) => method === 'sendMessage' && /Pilih layanan cloud/.test(body.text)));
+});
+
+test('a slow catalog has a loading screen and retry, and late inventory cannot replace the menu after Back', async () => {
+  const screens = [];
+  const requests = [];
+  let signalLoading;
+  let loading = new Promise(resolve => { signalLoading = resolve; });
+  const ui = createUI({ getSystem: () => ({ commerce:{ catalog:() => new Promise(resolve => requests.push(resolve)) } }),
+    db:{ isAdmin:async()=>false }, catalogLoadingMs:3, catalogWaitMs:40 });
+  const show = async (text,opts) => {
+    screens.push({ text,opts });
+    if (/Memuat katalog VPS/.test(text)) signalLoading();
+  };
+  const click = data => ui.callback({ from:{ id:7 },chat:{ type:'private' },callbackQuery:{ data,message:{text:'Before'} },
+    answerCbQuery:async()=>{},editMessageText:show,reply:show });
+  const waiting = click('ec:tiers');
+  await loading;
+  assert.match(screens.at(-1).text,/Memuat katalog VPS/);
+  await waiting;
+  assert.match(screens.at(-1).text,/Civo belum selesai/);
+  const retry = screens.at(-1).opts.reply_markup.inline_keyboard.flat().find(b => /Coba lagi/.test(b.text));
+
+  loading = new Promise(resolve => { signalLoading = resolve; });
+  const secondAttempt = click(retry.callback_data);
+  await loading;
+  await click('ec:home');
+  await secondAttempt;
+  requests.forEach(resolve => resolve({ items:[], status:[], disabled:false }));
+  assert.match(screens.at(-1).text,/Pilih layanan cloud/);
+});
+
+sqliteTest('pending inventory is shared across clicks and fetches Civo regions in bounded batches', async () => {
+  const store = openStorage(':memory:');
+  try {
+    let now = 0;
+    let active = 0;
+    let peak = 0;
+    const requested = [];
+    let releaseFirst;
+    const first = new Promise(resolve => { releaseFirst = resolve; });
+    const accounts = createAccounts({ store, vault:vault(randomBytes(32).toString('hex')), now:() => now, adapter:() => ({
+      validate:async() => ({ account:'fixture-account' }),
+      regions:async() => ['A','B','C'].map(code => ({ code })),
+      inventory:async region => {
+        requested.push(region);
+        peak = Math.max(peak, ++active);
+        if (region !== 'C') await first;
+        active--;
+        return { state:'AVAILABLE', region };
+      },
+    }) });
+    const draft = await accounts.validateDraft({owner:0,provider:'civo',token:'fixture-secret',actor:5});
+    accounts.save(0,'civo','Fixture',draft.sealed,draft.info,draft.id,5);
+    const firstRequest = accounts.inventory(draft.id);
+    await Promise.resolve();
+    assert.deepEqual(requested,['A','B']);
+    now += 65_000;
+    const retry = accounts.inventory(draft.id);
+    releaseFirst();
+    assert.deepEqual(await firstRequest, await retry);
+    assert.deepEqual(requested,['A','B','C']);
+    assert.equal(peak,2);
+  } finally { store.close(); }
 });
 
 sqliteTest('live local HTTP: inventory fail closed; encrypted credential and account boundaries; DNS writes audited', async t => {
@@ -764,7 +882,7 @@ sqliteTest('new tables migrate a prior V2 database without changing existing ord
   store.run('INSERT INTO payments(order_id,reference,payable) VALUES (?,?,?)', 'o', 'old-payment', 5013);
   store.close();
   const old = new DatabaseSync(file);
-  old.exec('DROP TABLE warranty_checks; DROP TABLE cloud_access_sends; DROP TABLE cloud_settings; DROP TABLE rdp_setups; DROP TABLE support_messages; DROP TABLE support_tickets; DROP TABLE cloud_announcements; DROP TABLE service_aliases; DROP TABLE cloud_preferences; DROP TABLE instance_watch; DROP TABLE care_outbox; DROP TABLE order_notices; DROP TABLE catalog_favorites; PRAGMA user_version=3;');
+  old.exec('DROP TABLE cloud_app_jobs; DROP TABLE warranty_checks; DROP TABLE cloud_access_sends; DROP TABLE cloud_settings; DROP TABLE rdp_setups; DROP TABLE support_messages; DROP TABLE support_tickets; DROP TABLE cloud_announcements; DROP TABLE service_aliases; DROP TABLE cloud_preferences; DROP TABLE instance_watch; DROP TABLE care_outbox; DROP TABLE order_notices; DROP TABLE catalog_favorites; PRAGMA user_version=3;');
   old.close();
   const migrated = openStorage(file);
   assert.equal(migrated.get('SELECT state FROM orders WHERE id=?', 'o').state, 'paid');
@@ -1094,4 +1212,222 @@ sqliteTest('Telegram API wizard deletes token before validation and rechecks adm
   await click(confirm);
   assert.equal(accounts.all(0).length, 1);
   await ui.callback({ ...stub, chat: { type: 'group' }, callbackQuery: { data: 'ec:admin' } });
+});
+
+sqliteTest('settings.js supplies QRIS to Cloud Store; one click opens both products, override cannot strand invoices', async t => {
+  const f = await fixture(t);
+  const env = { ...process.env, DB_DIR: path.dirname(f.filename), CLOUD_DB_PATH: f.filename + '.default',
+    CLOUD_CREDENTIAL_KEY: f.key, OWNER_IDS: '5' };
+  delete env.APEXID_API_KEY;
+  const child = spawnSync(process.execPath, ['-e', `
+    const assert=require('node:assert/strict');
+    const settings=require('./settings');
+    settings.payment={...settings.payment,apiKey:'qr-from-settings-fixture',enabled:true,baseUrl:'https://example.test'};
+    const {configuration}=require('./services/cloud').system({initialize:true});
+    assert.equal(configuration.apiKey(),'qr-from-settings-fixture');
+    assert.equal(configuration.gatewayStatus().source,'server');
+  `], { cwd: path.join(__dirname, '..'), env, encoding:'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+  const cfg = createConfiguration({ store:f.store, vault:vault(f.key), audit:f.accounts.audit,
+    isOwner:async uid=>uid===5, isAdmin:async uid=>uid===5, gatewayAvailable:()=>true,
+    defaults:{apiKey:'qr-from-settings-fixture'}, probeKey:async ()=>true });
+  const ui = createUI({ getSystem:()=>({configuration:cfg}), db:{ isAdmin:async uid=>uid===5,isOwner:async uid=>uid===5 } });
+  const screen = async (data, uid = 5) => {
+    const res = [];
+    const show = async (body, {reply_markup}) => res.push({body,buttons:reply_markup.inline_keyboard.flat()});
+    await ui.callback({ from:{id:uid},chat:{type:'private'},callbackQuery:{data},answerCbQuery:async()=>{},reply:show });
+    return res.at(-1);
+  };
+  const before = await screen('ec:salesconfig');
+  assert.match(before.body, /dari settings.js/);
+  assert(!before.buttons.some(b => b.callback_data === 'ec:gatewaykey'));
+  const toggle = before.buttons.find(b => b.callback_data === 'ec:saleflag:all:on');
+  await screen(toggle.callback_data, 7);
+  assert.equal(cfg.canSell('vps'), false);
+  assert.match((await screen(toggle.callback_data)).body, /VPS: Aktif · RDP Linux: Aktif/);
+  await cfg.saveGatewayKey(5, await cfg.prepareGatewayKey(5, 'qr-override-fixture'));
+  const account = await f.add(0,'civo');
+  f.store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)', 'test-pending', 7, account, '{}', 5000, 'pending', 1, null, 1);
+  await assert.rejects(cfg.useDefaultGateway(5), /QRIS belum selesai/);
+  assert.equal(cfg.apiKey(), 'qr-override-fixture');
+  f.store.run("UPDATE orders SET state='expired' WHERE id='test-pending'");
+  await cfg.useDefaultGateway(5);
+  assert.equal(cfg.apiKey(), 'qr-from-settings-fixture');
+  assert.equal(cfg.canSell('rdp'), true);
+});
+
+sqliteTest('Zone ID wizard stores scoped encrypted Cloudflare token and writes an idempotent quick subdomain', async t => {
+  const f = await fixture(t);
+  const dns = createDNS(f.accounts);
+  const ui = createUI({ getSystem: () => ({accounts:f.accounts,dns}), db:{isAdmin:async()=>false} });
+  let screen, removed = false;
+  const input = {from:{id:7},chat:{type:'private'},state:{},answerCbQuery:async()=>{},deleteMessage:async()=>{removed=true;},
+    reply:async(body,opts)=>{screen={body,buttons:opts.reply_markup.inline_keyboard.flat()};}};
+  const click = data => ui.callback({...input, callbackQuery:{data}});
+  const enter = value => {
+    const ctx = {...input,message:{text:value}};
+    return ui.scrubToken(ctx, () => ui.text(ctx));
+  };
+  const pick = label => click(screen.buttons.find(b => b.text.includes(label)).callback_data);
+  await click('ec:cfzone');
+  await enter(scopedZone.toUpperCase());
+  await enter('fixture-scoped-token');
+  assert.equal(removed, true);
+  assert.match(screen.body, /scoped.example.test/);
+  assert(!screen.body.includes('fixture-scoped-token'));
+  await pick('Konfirmasi');
+  const [account] = f.accounts.all(7);
+  assert.equal(JSON.parse(account.info).zone.id, scopedZone);
+  assert.equal(f.store.all('SELECT * FROM encrypted_api_credentials').some(x=>x.envelope.includes('fixture-scoped-token')),false);
+  await assert.rejects(dns.records(7,account.id,'z1'), /tidak terotorisasi/);
+  await assert.rejects(dns.records(8,account.id,scopedZone), /tidak tersedia/);
+  const rotation = await f.accounts.validateDraft({owner:7,id:account.id,provider:'cloudflare',actor:7,token:'fixture-rotated-token'});
+  f.accounts.save(7,account.provider,account.name,rotation.sealed,rotation.info,rotation.id,7,rotation.original);
+  assert.equal((await f.accounts.health(7,account.id,7)).health,'healthy');
+  await pick('Buat subdomain');
+  await pick('A · TTL 300');
+  await enter('app 192.0.2.7');
+  assert.match(screen.body, /Pratinjau subdomain/);
+  assert.match(screen.body, /app.scoped.example.test/);
+  await pick('Konfirmasi');
+  assert.match(screen.body,/Cloudflare menerima record/);
+  const choices = {name:'app',type:'A',content:'192.0.2.7',ttl:300};
+  assert.equal((await dns.createOnce(7,7,account.id,scopedZone,choices)).unchanged,true);
+  await assert.rejects(dns.createOnce(7,7,account.id,scopedZone,{...choices,ttl:60}), /nilai berbeda/);
+  assert.equal(f.state.records.length,1);
+  assert.equal(f.state.zoneChecks.at(-1), 'Bearer fixture-rotated-token');
+});
+
+sqliteTest('customer app jobs use only the paid VPS, pin SSH, protect secrets and block concurrent changes', async t => {
+  const f = await fixture(t);
+  const account = await f.add(0,'civo');
+  const id = 'customer-vps';
+  const insert = (order, paid, instance) => {
+    f.store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)',order,7,account,JSON.stringify({product:'vps'}),5000,'active',1,paid,1);
+    f.store.run('INSERT INTO cloud_instances VALUES (?,?,?,?,?,?)',order,instance.id,account,'TEST1','{}',null);
+    f.state.instances.push(instance);
+  };
+  const real = {id:'app-1',status:'ACTIVE',public_ip:'93.184.216.34',hostname:'customer-vps'};
+  insert(id,2,real);
+  insert('unpaid',null,{...real,id:'app-2'});
+  const callbacks = [];
+  const commands = [];
+  const messages = [];
+  let fail = false;
+  const queue = { canStart:()=>null, Job:class {}, submit:(job, fn)=>callbacks.push(()=>fn(job)) };
+  const pin = 'SHA256:'+'A'.repeat(43);
+  const apps = createApps({store:f.store,commerce:f.commerce,audit:f.accounts.audit,now:f.now,queue,
+    connect: async ({host,hostFingerprint,password})=>{
+      assert.equal(host,real.public_ip);
+      assert.equal(hostFingerprint,pin);
+      assert.equal(password,'private-ssh-password');
+      return { close(){},run:async (script,{stdin})=>{commands.push({script,stdin});return {code:fail && stdin ? 1 : 0};} };
+    }});
+  const input = {username:'root',pin,target:await apps.target(7,id)};
+  const notify = (...args)=>messages.push(args);
+  await assert.rejects(apps.start(8,id,'rdp',input,'private-ssh-password'), /Pesanan tidak ditemukan/);
+  await assert.rejects(apps.target(7,'unpaid','rdp'), /harus aktif/);
+  const spoof = await apps.start(7,id,'rdp',{...input,target:{...input.target,publicIp:'93.184.216.35'}},'private-ssh-password',notify);
+  await callbacks.shift()();
+  assert.equal(apps.details(7,id,spoof.id).state,'rejected');
+  assert.equal(commands.length,0);
+  const first = await apps.start(7,id,'rdp',input,'private-ssh-password',notify);
+  await assert.rejects(apps.start(7,id,'rdp',input,'private-ssh-password'), /masih berjalan/);
+  await assert.rejects(f.commerce.instanceAction(7,id,'delete'), /instalasi/);
+  assert.throws(()=>apps.orderForJob(8,first.id), /tidak ditemukan/);
+  fail=true;
+  await callbacks.shift()();
+  assert.equal(apps.details(7,id,first.id).state,'review');
+  assert(!messages.at(-1)[1]);
+  apps.release(7,id,first.id);
+  const second = await apps.start(7,id,'rdp',input,'private-ssh-password',notify);
+  fail=false;
+  await callbacks.shift()();
+  assert.equal(apps.details(7,id,second.id).state,'ready');
+  assert.match(messages.at(-1)[1], /apxrdp/);
+  assert.match(commands.at(-1).script,/127\.0\.0\.1:3389/);
+  assert(!commands.at(-1).script.includes(commands.at(-1).stdin.trim()));
+  assert(!fs.readFileSync(f.filename).includes('private-ssh-password'));
+  assert(!fs.readFileSync(f.filename).includes(commands.at(-1).stdin.trim()));
+  await assert.rejects(apps.target(7,id,'rdp'), /sudah selesai/);
+});
+
+sqliteTest('guided RDP pricing uses the existing VPS rule and rechecks the selected image before activation', async t => {
+  const f = await fixture(t);
+  const civo = await f.add(0,'civo');
+  f.state.images = [{id:'ubuntu-2404',name:'Ubuntu 24.04',state:'available',distribution:'ubuntu',version:'24.04'}];
+  const size = 'g3.small';
+  const choice = {accountId:civo,region:'TEST1',size,image:'ubuntu-2404'};
+  await assert.rejects(f.commerce.rdpPriceDraft(5,choice,10000), /Harga VPS dasar/);
+  f.commerce.setRule(5,civo,'TEST1',size,rule);
+  await assert.rejects(f.commerce.rdpPriceDraft(99,choice,10000), /Akses khusus/);
+  const draft = await f.commerce.rdpPriceDraft(5,choice,20000);
+  assert.equal(draft.amounts.SUBSLOW, quote(rule,'SUBSLOW',30)+20000);
+  await assert.rejects(f.commerce.savePriceDraft(5,await f.commerce.rdpPriceDraft(5,{...choice,image:'not-live'},20000)), /Stok/);
+  await f.commerce.savePriceDraft(5,draft);
+  const [vps] = (await f.commerce.catalog('SUBSLOW',30)).items;
+  assert.equal(vps.amount, quote(rule,'SUBSLOW',30));
+  const list = await f.commerce.catalog('SUBSLOW',30,false,'rdp',true);
+  assert.equal(list.items[0].amount, vps.amount+20000);
+  assert.equal(list.items[0].image,choice.image);
+});
+
+test('quick DNS accepts zone-relative or fully qualified names without duplicating the suffix', () => {
+  const input = {type:'CNAME',content:'destination.example.test',ttl:1};
+  const zone = 'example.test';
+  assert.equal(recordInput('cloudflare',zone,{...input,name:'APP.example.test.'}).relative,'app');
+  assert.equal(recordInput('cloudflare',zone,{...input,name:'example.test'}).relative,'@');
+  assert.throws(()=>recordInput('cloudflare',zone,{...input,name:'else.invalid.'}), /di luar zona/);
+});
+
+sqliteTest('Pterodactyl, cPanel and Hermes job runners verify the target and select only their approved installer', async t => {
+  const f = await fixture(t);
+  const account = await f.add(0,'civo');
+  const id = 'installer-test-order';
+  const vm = {id:'installation-vm',status:'ACTIVE',public_ip:'93.184.216.34'};
+  f.state.instances.push(vm);
+  f.store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)',id,7,account,'{"product":"vps"}',8000,'active',1,2,2);
+  f.store.run('INSERT INTO cloud_instances VALUES (?,?,?,?,?,?)',id,vm.id,account,'TEST1','{}',null);
+  let run;
+  let dns = true;
+  const commands = [];
+  const notifications = [];
+  const pin = 'SHA256:' + 'B'.repeat(43);
+  const apps = createApps({store:f.store,commerce:f.commerce,audit:f.accounts.audit,now:f.now,
+    queue:{canStart:()=>null,Job:class{},submit:(job, fn)=>{run=()=>fn(job);}},
+    resolve:async (domain, ip)=>{
+      assert.equal(domain,'panel.example.com');
+      assert.equal(ip,vm.public_ip);
+      return dns;
+    },
+    connect:async ({host, hostFingerprint})=>{
+      assert.equal(host,vm.public_ip);
+      assert.equal(hostFingerprint,pin);
+      return {close(){},run:async cmd=>{commands.push(cmd);return {code:0};}};
+    },
+    ptero:{
+      preflight:async args=>{ assert.equal(args.hostFingerprint,pin); commands.push('panel-read-only'); return {blockers:[]}; },
+      install:async (args,job,update)=>{ assert.equal(args.ssl,true); commands.push('panel-install'); update([{status:'run',title:'Verify HTTPS'}]); return {result:{status:'success'}}; },
+    }});
+  const options = {username:'root',pin,target:await apps.target(7,id),domain:'panel.example.com',email:'admin@panel.example.com'};
+  const notify = (...args)=>notifications.push(args);
+  dns=false;
+  const blocked = await apps.start(7,id,'cpanel',options,'fixture-ssh',notify);
+  await run();
+  assert.equal(apps.details(7,id,blocked.id).stage,'dns');
+  assert.deepEqual(commands,[]);
+  dns=true;
+  f.advance(10 * 60_000);
+  for (const app of ['cpanel','hermes','ptero']) {
+    const row = await apps.start(7,id,app,options,'fixture-ssh',notify);
+    await run();
+    assert.equal(apps.details(7,id,row.id).state,'ready');
+  }
+  assert.match(commands[0], /set -- 'check'/);
+  assert.match(commands[1], /securedownloads\.cpanel\.net\/latest/);
+  assert.match(commands[3], /runuser -u apx-hermes/);
+  assert.match(commands[3], /--no-gateway-service/);
+  assert.deepEqual(commands.slice(4), ['panel-read-only','panel-install']);
+  assert.match(notifications.at(-1)[1], /Admin: apxowner\nSandi: /);
+  assert(!JSON.stringify(apps.history(7,id)).includes(notifications.at(-1)[1].split('Sandi: ').at(-1)));
 });

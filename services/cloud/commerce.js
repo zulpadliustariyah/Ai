@@ -1,5 +1,7 @@
 'use strict';
 
+const { locksApp } = require('./storage');
+
 const { randomUUID } = require('node:crypto');
 const { isIP } = require('node:net');
 const { purchaseReceipt } = require('./experience');
@@ -166,13 +168,29 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     return { choice, rule: updated, amounts, previous: JSON.stringify(old) };
   }
 
+  async function rdpPriceDraft(actor, choice, surcharge) {
+    await requireStaff(actor);
+    const old = findRule(choice.accountId, choice.region, choice.size);
+    if (!old) throw new Error('Harga VPS dasar harus disimpan sebelum mengatur RDP.');
+    if (!Number.isSafeInteger(surcharge) || surcharge < 0 || surcharge > limits.max) {
+      throw new Error('Harga: masukkan biaya tambahan RDP per 30 hari dalam rupiah.');
+    }
+    const rule = { ...old, rdpImage: choice.image, rdpSurcharge: surcharge };
+    const amounts = Object.fromEntries(Object.keys(TIERS).map(t => [t, quote(rule, t, 30) + surcharge]));
+    if (Object.values(amounts).every(amount => amount < limits.min || amount > limits.max)) {
+      throw new Error('Harga RDP di luar batas nominal QRIS untuk semua tier.');
+    }
+    return { choice, rule, amounts, previous: JSON.stringify(old), rdpOnly: true };
+  }
+
   async function savePriceDraft(actor, draft) {
     await requireStaff(actor);
-    const { choice, rule, previous } = draft;
+    const { choice, rule, previous, rdpOnly } = draft;
     const [stock] = await accounts.inventory(choice.accountId, choice.region, true);
     const size = stock?.sizes?.find(s => s.name === choice.size);
     if (!stock || !available(stock) || !ruleReady(stock, rule) || !size ||
-        (rule.entryPromo && !entrySize(size.cpu_cores, size.ram_mb))) {
+        (rule.entryPromo && !entrySize(size.cpu_cores, size.ram_mb)) ||
+        (rdpOnly && !stock.images.some(img => img.id === rule.rdpImage && imageFits(img, size) && supportsDesktop(img, size)))) {
       throw new Error('Stok, jaringan, firewall, atau SSH key berubah. Buka ulang pengaturan harga.');
     }
     await requireStaff(actor);
@@ -608,7 +626,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     }
     const config = { ...row.config, hostname: `${row.config.shortName}-r-${claimId.slice(0, 8)}`, tag: `apx-r-${claimId}` };
     const locked = store.tx(() => {
-      if (!previous || instance(row.id)?.provider_id !== previous.provider_id || order(row.id).state !== 'active' ||
+      if (locksApp(store, row.id) || !previous || instance(row.id)?.provider_id !== previous.provider_id || order(row.id).state !== 'active' ||
           warranty(row.id).remaining < 1 || accountBusy(row.account_id)) return false;
       return store.run("UPDATE warranty_claims SET state='replacing',created_at=? WHERE id=? AND state='approved'", now(), claimId) === 1;
     });
@@ -691,6 +709,9 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     if (['tags', 'snapshot'].includes(action) && !/^[\w., -]{1,100}$/.test(value || '')) throw new Error('Nama atau tag tidak valid.');
     const api = accounts.access(0, record.account_id, { management: true }).api;
     if (action === 'details') return api.details(record.provider_id, record.region);
+    if (['start','stop','reboot','delete'].includes(action) && locksApp(store, id)) {
+      throw new Error('VPS sedang menjalankan instalasi atau menunggu pemeriksaan hasilnya.');
+    }
     if (action === 'delete' && warranty(id)?.claims.some(c => ['pending', 'approved', 'replacing', 'uncertain'].includes(c.state))) {
       throw new Error('Selesaikan klaim sebelum menghapus VPS.');
     }
@@ -779,7 +800,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     return 'sent';
   }
 
-  return { catalog, inspectCatalog, staffCatalog, createStaffOrder, setRule, priceDraft, savePriceDraft,
+  return { catalog, inspectCatalog, staffCatalog, createStaffOrder, setRule, priceDraft, rdpPriceDraft, savePriceDraft,
     invoice, qrPhoto, payment, order, myOrder, sync, recordRefund, alternatives, chooseAlternative,
     provision, reconcile, warranty, claim, checkWarranty, pollWarranty, review, replace,
     reconcileReplacement, instanceAction, delivery, sendAccess,

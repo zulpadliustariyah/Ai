@@ -123,3 +123,17 @@ test('connect(): handshake timeout tidak memicu percobaan kedua (konfigurasi cad
     assert.equal(scenario.attempts.length, 1);
   } finally { srv.close(); }
 });
+
+test('purchased VPS SSH rejects a changed pinned Ed25519 host before running commands', async () => {
+  reset();
+  const pin = ssh.fpFromHex(FP1);
+  const connected = await ssh.connect(args({ hostFingerprint: pin }));
+  assert.equal(connected.hostFp, pin);
+  assert.equal(scenario.attempts[0].hostHash, 'sha256');
+  assert.deepEqual(scenario.attempts[0].algorithms, { serverHostKey: ['ssh-ed25519'] });
+  reset();
+  scenario.connect = okConnect(FP2);
+  scenario.exec = () => assert.fail('No command after fingerprint mismatch');
+  await assert.rejects(ssh.connect(args({ hostFingerprint: pin })), /verification failed/);
+  assert.equal(scenario.attempts.length, 1);
+});
