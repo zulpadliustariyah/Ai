@@ -73,7 +73,8 @@ async function createDepositInvoice({ telegramId, amount }) {
 
 async function fulfillDeposit(deposit, telegram) {
   if (deposit.status === 'paid') return;
-  await db.addBalance(deposit.telegramId, deposit.amount, { type: 'deposit', reference: deposit.reference, note: 'Top up via QRIS' });
+  const credited = await db.creditDepositOnce(deposit.telegramId, deposit.reference, deposit.amount);
+  if (!credited.ok) throw new Error('Saldo deposit belum dapat dicatat.');
   await db.updateDeposit(deposit.id, { status: 'paid', paidAt: new Date().toISOString() });
   await db.logActivity({ type: 'deposit_paid', telegramId: deposit.telegramId, detail: `Deposit ${deposit.id} sebesar ${deposit.amount} lunas` });
   if (telegram) {
@@ -306,19 +307,31 @@ Gunakan setelah Windows selesai dipasang. Simpan pesan ini secara pribadi.`,
 }
 
 // ── Status check + fulfillment dispatcher ───────────────────────────────────
+const depositChecks = new Map();
 async function checkAndSync(id, telegram) {
+  if (!id.startsWith('DP')) return syncRecord(id, telegram);
+  if (depositChecks.has(id)) return { ...await depositChecks.get(id), changed: false };
+  const check = syncRecord(id, telegram);
+  depositChecks.set(id, check);
+  try { return await check; } finally { depositChecks.delete(id); }
+}
+
+async function syncRecord(id, telegram) {
   if (id.startsWith('DP')) {
     const deposit = await db.getDeposit(id);
     if (!deposit) return { found: false };
     if (deposit.status !== 'pending') return { found: true, kind: 'deposit', record: deposit, changed: false };
     let gw;
     try {
-      gw = await apexid.checkStatus({ orderId: deposit.reference });
+      gw = await apexid.checkStatus({ orderId: deposit.reference, strict: true });
     } catch (err) {
       return { found: true, kind: 'deposit', record: deposit, changed: false, error: err.message };
     }
     const status = gw.status;
-    if (apexid.isPaidStatus(status)) {
+    if (gw.paid === true) {
+      if (!apexid.verifiedPayment(gw, { reference: deposit.reference, payable: deposit.total, amount: deposit.amount })) {
+        return { found: true, kind: 'deposit', record: deposit, changed: false, error: 'Nomor atau nominal pembayaran belum cocok.' };
+      }
       await fulfillDeposit(deposit, telegram);
       return { found: true, kind: 'deposit', record: await db.getDeposit(id), changed: true, paid: true };
     }

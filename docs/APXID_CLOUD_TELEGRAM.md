@@ -8,7 +8,13 @@ Buka **Panel Admin → Settings → API, Token & Cloud** dari percakapan pribadi
 
 1. **QRIS bawaan:** Cloud Store mengambil kunci yang sudah dipakai di `settings.js` saat tidak ada kunci terpisah.
 2. **Sumber di panel:** Admin dapat melihat apakah Cloud Store memakai konfigurasi lama atau kunci yang ditetapkan Owner. Kunci tidak ditampilkan.
-3. **Aktifkan VPS + RDP:** Buka kedua jenis penjualan sekaligus dari panel **Penjualan Cloud**, jika gateway tersedia.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:43a1c5e3f757a128e1cd05c0289c1568ec7d706823ed94e9889b2d9fe1d4c0d5 -->
+
+3. **Aktifkan VPS + RDP:** Buka kedua jenis penjualan sekaligus dari panel **Penjualan Cloud**. Saldo tetap bisa dipakai saat QRIS belum tersedia.
+
+<!-- /coderabbit-ai-generated:v1 -->
 4. **Uji koneksi QRIS:** Periksa kredensial tanpa membuat invoice.
 5. **Kembali ke QRIS bawaan:** Owner dapat melepas konfigurasi terpisah setelah semua invoice dan pemeriksaan pembayaran selesai.
 6. **Pengaturan RDP tanpa JSON:** Di **Atur Harga VPS → Atur harga RDP**, pilih paket dan image Ubuntu yang ditampilkan Civo.
@@ -16,7 +22,13 @@ Buka **Panel Admin → Settings → API, Token & Cloud** dari percakapan pribadi
 
 ## Pelanggan: beli layanan dan pasang aplikasi
 
-8. **Tahap pembelian:** Pilih paket, lengkapi konfigurasi, bayar invoice, lalu konfirmasi pembuatan.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:73c94bc80fcfc14f5f1eef3cd7a851bf22c41fef97dba14f0f8449e5728d88c3 -->
+
+8. **Tahap pembelian:** Pilih paket, lengkapi konfigurasi, lalu pilih **Saldo Bot** atau **QRIS**. Setelah pembayaran terverifikasi, pembuatan berjalan otomatis dan bot mengirim struk. Jika stok berubah, pilih alternatif atau coba cek stok lagi. Pembayaran lewat saldo juga bisa dikembalikan ke dompet dari pesanan tersebut.
+
+<!-- /coderabbit-ai-generated:v1 -->
 9. **Ringkasan pembelian ringkas:** Bandingkan spesifikasi, region, OS, garansi, subtotal, dan akses sebelum melanjutkan. Tombol kembali mengarah ke pemilihan paket atau OS sebelumnya.
 10. **Instalasi opsional:** Buka **Layanan Saya → Kelola VPS → Instal aplikasi** pada VPS aktif. Pilih **Lewati** jika hanya membutuhkan VPS.
 11. **Panel Pterodactyl:** Ubuntu 22.04/24.04, domain mengarah ke IPv4 VPS, DNS only, dan port 80/443 tersedia. Wings dipasang terpisah. Lihat [dokumentasi Pterodactyl](https://pterodactyl.io/).

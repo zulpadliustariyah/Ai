@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const legacy = require('../services/database');
-const { system } = require('../services/cloud');
+const { system, fulfillOrders } = require('../services/cloud');
 const { CloudSetupError } = require('../services/cloud/setup');
 const { providers, ProviderError } = require('../services/cloud/providers');
 const { TIERS, DURATIONS, ENTRY_PRICE, entrySize } = require('../services/cloud/commerce');
@@ -44,11 +44,14 @@ const back = [cb('☁️ Cloud Store', 'home'), { text: '🏠 Home', callback_da
 const adminSettings = { text: '← Settings Admin', callback_data: 'adm_settings' };
 const descriptions = {
   invoice_creating: 'Sedang membuat invoice', invoice_unknown: 'Invoice belum terverifikasi; hubungi support.',
-  pending: 'Menunggu pembayaran', paid: 'Pembayaran terverifikasi', expired: 'Invoice kedaluwarsa / dibatalkan',
-  staff_approved: 'Provisioning admin disetujui',
+  pending: 'Menunggu pembayaran', paid: 'Pembayaran terverifikasi. VPS masuk antrean pembuatan otomatis.', expired: 'Invoice kedaluwarsa / dibatalkan',
+  staff_approved: 'Pembuatan internal admin disetujui',
+  wallet_pending: 'Pembayaran saldo sedang dipastikan. Jangan bayar lagi.',
+  wallet_declined: 'Saldo kurang. Tidak ada saldo yang dipotong.',
+  wallet_refunding: 'Pengembalian dana ke saldo sedang diproses.',
   stock_review: 'Stok berubah. Dana tetap dicatat; hubungi support untuk opsi atau refund.',
   payment_review: 'Pembayaran perlu diperiksa admin', provisioning: 'Sedang membuat VPS', uncertain: 'Status VPS perlu diperiksa admin',
-  refunded: 'Refund yang telah diselesaikan dicatat oleh admin',
+  refunded: 'Pengembalian dana selesai',
   active: 'VPS tercatat', deleting: 'Sedang menghapus VPS', deleted: 'VPS dihapus', delete_review: 'Penghapusan perlu diperiksa admin',
 };
 const claimVerdicts = {
@@ -65,7 +68,7 @@ const protectedView = async (ctx, text) => ctx.reply(text, { protect_content: tr
 const orderFilters = { all: 'Semua', awaiting: 'Menunggu pembayaran', paid: 'Sudah dibayar', attention: 'Perlu tindakan', finished: 'Selesai / ditutup' };
 const sorts = { price: 'Termurah', ram: 'RAM terbesar', cpu: 'CPU terbanyak' };
 
-function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWaitMs = 6500, catalogLoadingMs = 300 } = {}) {
+function createUI({ getSystem = system, db = legacy, fulfill = fulfillOrders, now = Date.now, catalogWaitMs = 6500, catalogLoadingMs = 300 } = {}) {
   const sessions = new Map();
   const busy = new Map();
   const catalogLoads = new Map();
@@ -207,10 +210,23 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
     if (c.staffProvision && !await isStaff(ctx)) throw new Error('Akses khusus admin.');
     const w = cloud.commerce.warranty(id);
     const rows = [];
-    if (row.state === 'pending') rows.push([cb('Periksa QRIS', 'pay:' + id),
-      qrImage ? cb('Kembali ke pesanan', 'order:' + id) : cb('Tampilkan QR', 'qr:' + id)]);
-    if (['paid', 'staff_approved', 'stock_review'].includes(row.state)) rows.push([cb('Konfirmasi provisioning', 'provision:' + id)]);
-    if (row.state === 'stock_review' && !c.staffProvision) rows.push([cb('Lihat alternatif', 'alternatives:' + id)]);
+    if (row.state === 'pending') {
+      const link = cloud.commerce.qrDetails?.(own(ctx), id)?.payUrl;
+      rows.push([cb('Periksa QRIS', 'pay:' + id),
+        qrImage ? cb('Kembali ke pesanan', 'order:' + id) : cb('Tampilkan QR', 'qr:' + id)]);
+      if (link) rows.push([{ text: 'Buka halaman pembayaran QRIS', url: link }]);
+    }
+    if (row.state === 'payment_review') rows.push([cb('Periksa ulang QRIS', 'pay:' + id)]);
+    if (row.state === 'wallet_declined') rows.push([{ text: 'Isi saldo', callback_data: 'wal_deposit' },
+      cb('Beli lagi', c.product === 'rdp' ? 'rdp' : 'tiers')]);
+    if (c.staffProvision && ['staff_approved','stock_review'].includes(row.state)) {
+      rows.push([cb('Buat VPS admin', 'provision:' + id)]);
+    } else if (row.state === 'stock_review') {
+      rows.push([cb('Lihat alternatif', 'alternatives:' + id), cb('Coba stok lagi', 'stockretry:' + id)]);
+      if (c.paymentMethod === 'wallet') rows.push([cb('Kembalikan ke saldo', 'wrefund:' + id)]);
+    } else if (['paid','provisioning','wallet_pending','wallet_refunding'].includes(row.state)) {
+      rows.push([cb('Muat ulang status', 'order:' + id)]);
+    }
     if (row.state === 'active') rows.push(c.product === 'rdp' ?
       [cb('🖥 Akses Desktop RDP', 'rdpaccess:' + id), cb('Kelola VPS', 'vps:' + id)] : [cb('Kelola VPS', 'vps:' + id)]);
     if (row.state === 'active' && c.product !== 'rdp' && cloud.apps) rows.push(
@@ -222,17 +238,18 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
     const rdpState = c.product === 'rdp' && row.state === 'active' ? cloud.rdp.status(own(ctx), id)?.state : null;
     const title = '📦 Pesanan ' + productName(c);
     const lines = [
-      ...(row.state === 'pending' ? ['3/4 · Bayar invoice QRIS'] : row.state === 'paid' ? ['4/4 · Konfirmasi VPS'] : []),
+      ...(row.state === 'pending' ? ['3/4 · Bayar invoice QRIS'] : ['paid','provisioning'].includes(row.state) ? ['4/4 · Pembuatan otomatis'] : []),
       `#${id}`, c.staffProvision && row.state === 'stock_review' ? 'Stok berubah. Periksa akun atau konfigurasi di menu admin.' : descriptions[row.state] || row.state,
       ...(rdpState ? [rdpState === 'ready' ? 'Desktop: pemeriksaan koneksi lulus.' :
         rdpState === 'review' ? 'Desktop: perlu diperiksa admin.' : 'Desktop: menunggu instalasi dan pemeriksaan koneksi.'] : []),
       [c.tier, c.provider, c.region, c.os].filter(Boolean).join(' · '),
-      `${c.cpu} vCPU · ${c.ram} MB · ${c.storage} GB` + (c.days ? ` · ${c.days} hari` : ''),
+      specs(c) + (c.days ? ` · ${c.days} hari` : ''),
       nickname ? `${nickname} · ${c.hostname}` : c.hostname,
       c.staffProvision ? 'Rp0 di bot. Civo dapat menagih biaya server.' : `Harga: ${money(row.amount)}`,
-      ...(p?.payable ? [`Total QRIS: ${money(p.payable)}`, `Invoice: ${date(p.expires_at)}`] : []),
+      ...(p?.payable ? c.paymentMethod === 'wallet' ? [`Total saldo: ${money(p.payable)}`] :
+        [`Total QRIS: ${money(p.payable)}`, ...(p.expires_at != null ? [`Invoice: ${date(p.expires_at)}`] : [])] : []),
       ...(qrImage ? ['Bayar tepat sesuai total QRIS.'] : []),
-      ...(row.paid_at ? [`Akhir periode: ${date(row.paid_at + c.days * 86_400_000)}`] : []),
+      ...(row.paid_at && row.state === 'active' ? [`Akhir periode: ${date(row.paid_at + c.days * 86_400_000)}`] : []),
     ];
     const buttons = [...rows, [cb('🎫 Bantuan pesanan', 'tkcreate:' + id), cb('Layanan Saya', 'orders')]];
     return qrImage ? picture(ctx, qrImage, title, lines, buttons) : view(ctx, title, lines, buttons);
@@ -351,6 +368,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
     const names = new Map(cloud.accounts.all(0).map(a => [a.id, a.name]));
     const cfg = cloud.configuration;
     const gateway = cfg.gatewayStatus();
+    const hasWallet = cfg.walletAvailable === true;
     const rows = [
       [cb('Atur Harga VPS', 'pricing'), cb('Penjualan & QRIS', 'salesconfig')],
       [cb('Buka katalog pelanggan', 'tiers'), cb('Kelola Akun', 'accounts:s')],
@@ -370,6 +388,11 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
     ], rows), 'admin', true, rows);
   }
 
+  function afterPayment(ctx, cloud, row) {
+    void cloud.experience?.dispatch(ctx.telegram, row.id).catch(() => {});
+    void fulfill(cloud).catch(() => {});
+  }
+
   async function launch(ctx, cloud, row) {
     const uid = own(ctx);
     const id = row.id;
@@ -383,16 +406,18 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
   async function salesScreen(ctx, cloud) {
     const cfg = cloud.configuration;
     const gateway = cfg.gatewayStatus();
+    const hasWallet = cfg.walletAvailable === true;
     const owner = await isOwner(ctx);
     const row = (product, label) => [cb((cfg.wanted(product) ? 'Jeda ' : 'Aktifkan ') + label,
       'saleflag:' + product + ':' + (cfg.wanted(product) ? 'off' : 'on'))];
     return view(ctx, '💳 Penjualan Cloud', [
       `QRIS: ${gateway.ready ? gateway.source === 'server' ? 'Siap · dari settings.js' : 'Siap · diatur oleh Owner' : 'Belum tersedia'}`,
       `VPS: ${cfg.canSell('vps') ? 'Aktif' : 'Nonaktif'} · RDP Linux: ${cfg.canSell('rdp') ? 'Aktif' : 'Nonaktif'}`,
-      'Jeda penjualan menghentikan invoice baru. Pesanan yang sudah dibayar tetap dapat diproses.',
+      ...(hasWallet ? ['Metode pembayaran: saldo bot' + (gateway.ready ? ' atau QRIS.' : '. QRIS belum tersedia.')] : []),
+      'Jeda penjualan menghentikan pembayaran baru. Pesanan yang sudah dibayar tetap dapat diproses.',
       ...(!gateway.ready ? ['Owner dapat menyiapkan kunci QRIS ApexID dari menu ini.'] : []),
     ], [
-      ...(gateway.ready && !(cfg.canSell('vps') && cfg.canSell('rdp')) ?
+      ...((gateway.ready || hasWallet) && !(cfg.canSell('vps') && cfg.canSell('rdp')) ?
         [[cb('✅ Aktifkan VPS + RDP', 'saleflag:all:on')]] : []),
       ...(owner && !gateway.ready ? [[cb('🔑 Atur QRIS', 'gatewaykey')]] : []),
       ...(owner && gateway.source === 'telegram' && gateway.defaultReady ?
@@ -416,7 +441,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
       `OS: ${imageLabel(selection).label}`,
       `Garansi: ${TIERS[selection.tier].days} hari · ${TIERS[selection.tier].replacements}× penggantian`,
       '',
-      `Subtotal: ${money(selection.amount)} · biaya QRIS tampil di invoice`,
+      `Subtotal: ${money(selection.amount)} · pilih metode pembayaran saat checkout`,
       ...(!purchaseOpen ? ['Pembelian belum dibuka. Harga dapat dilihat.'] : []),
       ...(selection.product === 'rdp' ? ['Desktop Ubuntu + Xfce melalui terowongan SSH.'] : []),
       ...(selection.product !== 'rdp' ? [selection.sshKey ? 'Akses memakai kunci SSH yang dikonfigurasi untuk paket ini.' :
@@ -511,7 +536,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
       intro: [`1/4 · Pilih paket · ${tier} · ${days} hari · ${sorts[sort]}`,
         `Garansi ${TIERS[tier].days} hari · ${TIERS[tier].replacements}× replacement`, query ? `Pencarian: ${query}` : '',
         [region ? 'Region: ' + region : '', memory ? `RAM: ${ram(memory)}` : ''].filter(Boolean).join(' · '),
-        offers.length ? `${offers.length} paket · harga sebelum biaya QRIS` :
+        offers.length ? `${offers.length} paket · harga dasar` :
           query ? 'Tidak ada paket yang cocok dengan pencarian.' : 'Belum ada paket dengan harga dan stok yang bisa ditampilkan.',
         found.disabled ? 'Pembelian belum dibuka.' : '',
         found.status?.some(v => v.state === 'PROVIDER ERROR') ? 'Stok sebagian akun belum bisa diperiksa di Civo.' : '',
@@ -855,7 +880,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
           }, 'admin', true);
         if (action === 'refund') {
           const selected = cloud.commerce.order(arg);
-          if (!selected || !['paid','stock_review'].includes(selected.state)) throw new Error('Pesanan tidak dapat direfund dari menu ini.');
+          if (!selected || selected.config.paymentMethod === 'wallet' || !['paid','stock_review'].includes(selected.state)) throw new Error('Pesanan tidak dapat direfund dari menu ini.');
           set(ctx, { step: 'refund', staff: true, id: arg });
           await prompt(ctx, 'Catat refund yang telah diselesaikan', ['Setelah mengembalikan dana melalui penyedia pembayaran, kirim nomor referensi refund.']);
         }
@@ -1075,10 +1100,42 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
         await track(ctx, row);
       }
       else if (action === 'receipt') await cloud.experience.resend(ctx.telegram, uid, arg);
+      else if (action === 'wbuy' || action === 'qbuy') {
+        if (s?.step !== 'checkout' || s.nonce !== arg) throw new Error('Menu kedaluwarsa. Buka kembali.');
+        const { orderId, selection, hostname, rdpBuyerKey } = s;
+        if (action === 'wbuy') {
+          const row = await cloud.commerce.payWallet(uid, orderId, selection, hostname, rdpBuyerKey);
+          sessions.delete(uid);
+          if (row.paid_at != null) afterPayment(ctx, cloud, row);
+          await orderScreen(ctx, cloud, orderId);
+        } else {
+          const res = await cloud.commerce.invoice(uid, orderId, selection, hostname, rdpBuyerKey);
+          sessions.delete(uid);
+          await orderScreen(ctx, cloud, orderId, res.photo);
+        }
+      }
       else if (action === 'pay') {
         const result = await cloud.commerce.sync(arg, uid);
+        if (result.order?.paid_at != null) afterPayment(ctx, cloud, result.order);
         await orderScreen(ctx, cloud, arg);
-        if (result.order?.paid_at) await cloud.experience.dispatch(ctx.telegram, arg);
+      }
+      else if (action === 'stockretry') {
+        const row = cloud.commerce.myOrder(uid, arg);
+        if (row.config.staffProvision || row.state !== 'stock_review' || row.paid_at == null) {
+          throw new Error('Pesanan belum bisa dicek ulang.');
+        }
+        await cloud.commerce.provision(uid, arg);
+        await orderScreen(ctx, cloud, arg);
+      }
+      else if (action === 'wrefund') {
+        const row = cloud.commerce.myOrder(uid, arg);
+        if (row.config.paymentMethod !== 'wallet' || row.state !== 'stock_review') throw new Error('Pesanan tidak memenuhi syarat pengembalian saldo.');
+        await confirm(ctx, 'Kembalikan dana ke saldo?', [
+          `${money(row.amount)} akan ditambahkan ke saldo bot. Pesanan ini ditutup.`,
+        ], async c => {
+          await cloud.commerce.refundWallet(uid, arg);
+          return orderScreen(c, cloud, arg);
+        }, 'order:' + arg);
       }
       else if (action === 'qr') {
         const photo = await cloud.commerce.qrPhoto(uid, arg);
@@ -1091,14 +1148,20 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
         alternatives, v => `${v.provider} · ${v.region} · ${v.cpu} vCPU · ${v.ram} MB`,
         (c, v) => confirm(c, 'Konfirmasi perubahan VPS', [`${v.provider} · ${v.region} · ${v.os}`,
           `${v.cpu} vCPU · ${v.ram} MB · ${v.storage} GB`, money(v.amount)], async cc => {
-          await cloud.commerce.chooseAlternative(uid, arg, v);
+          const selected = await cloud.commerce.chooseAlternative(uid, arg, v);
+          afterPayment(cc, cloud, selected);
           return orderScreen(cc, cloud, arg);
         }, 'order:' + arg), 'order:' + arg);
       }
       else if (action === 'provision') {
         const row = cloud.commerce.myOrder(uid, arg);
-        if (row.config.staffProvision) needStaff();
-        await confirm(ctx, row.config.staffProvision ? 'Konfirmasi provisioning admin' : 'Konfirmasi VPS setelah pembayaran', [
+        if (!row.config.staffProvision) {
+          if (row.state === 'paid') afterPayment(ctx, cloud, row);
+          await orderScreen(ctx, cloud, arg);
+          return true;
+        }
+        needStaff();
+        await confirm(ctx, 'Konfirmasi provisioning admin', [
           `${row.config.hostname} · ${row.config.provider} · ${row.config.region}`, `${row.config.os} · ${row.config.size}`,
           ...(row.config.staffProvision ? ['Rp0 di bot. Civo dapat menagih biaya server.'] : []),
         ], c => launch(c, cloud, row), 'order:' + arg, Boolean(row.config.staffProvision));
@@ -1206,7 +1269,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
     }
     // Local input errors are written in Indonesian. Never relay remote response or Telegram errors.
     const m = err?.message;
-    if (typeof m === 'string' && /^(Akun |Akses |Provider |Pesanan |Klaim |Menu |Nama |Record |Target |Jenis |Zone |TTL |Prioritas |Harga[: ]|Aturan |Tier |Hostname:|Isi alasan|Stok |VPS |Selesaikan |Aplikasi[ :]|Penjualan[: ]|Tindakan |Pilihan |Tiket[ :]|Balasan:|Pengumuman[ :]|RDP[ :]|Kunci SSH:|Token QRIS |Token API tidak valid)/.test(m)) {
+    if (typeof m === 'string' && /^(Akun |Akses |Provider |Pesanan |Klaim |Menu |Nama |Record |Target |Jenis |Zone |TTL |Prioritas |Harga[: ]|Aturan |Tier |Hostname:|Isi alasan|Stok |VPS |Selesaikan |Aplikasi[ :]|Pembayaran[ :]|Penjualan[: ]|Tindakan |Pilihan |Tiket[ :]|Balasan:|Pengumuman[ :]|RDP[ :]|Kunci SSH:|Token QRIS |Token API tidak valid)/.test(m)) {
       return m.slice(0, 250);
     }
     return 'Tidak dapat menyelesaikan permintaan. Coba buka ulang atau hubungi support.';
@@ -1228,7 +1291,7 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
     if (ctx.chat?.type !== 'private' || !ctx.from || typeof ctx.message?.text !== 'string') return false;
     const uid = own(ctx);
     const s = getSession(uid);
-    if (!s || ['picker','confirm','zoneMenu','recordMenu','claimMenu','catalogRetry','cf-mode'].includes(s.step)) return false;
+    if (!s || ['checkout','picker','confirm','zoneMenu','recordMenu','claimMenu','catalogRetry','cf-mode'].includes(s.step)) return false;
     const value = s.step === 'app-pass' && ctx.message.text.trim() !== '/cancel' ? ctx.message.text : ctx.message.text.trim();
     if (!sensitiveSteps.has(s.step) && value.startsWith('/') && value !== '/cancel') return false;
     if (busy.has(uid)) return true;
@@ -1347,16 +1410,25 @@ function createUI({ getSystem = system, db = legacy, now = Date.now, catalogWait
           return true;
         }
         const w = TIERS[v.tier];
-        await confirm(ctx, 'Ringkasan ' + productName(v), [
+        const methods = cloud.commerce.checkoutMethods(v.product || 'vps', v.amount);
+        const balance = methods.wallet ? await db.getBalance(uid) : null;
+        const draft = set(ctx, { ...s, step: 'checkout', hostname: value, returnTo: c => askHostname(c, s) });
+        await view(ctx, '💳 Pembayaran ' + productName(v), [
           `${v.provider} · ${v.region} · ${v.os}`, `${specs(v)} · IP publik`,
           `Hostname: ${value}-${s.orderId.slice(0, 8)}`,
           `${v.tier} · ${v.days} hari · ${w.days} hari garansi / ${w.replacements} replacement`,
           ...(v.product === 'rdp' ? ['Remote Desktop Ubuntu/Xfce via SSH.'] : []),
-          `Harga: ${money(v.amount)} + biaya QRIS (jika ada)`, 'Konfirmasi untuk membuat invoice QRIS.',
-        ], async c => {
-          const res = await cloud.commerce.invoice(uid, s.orderId, v, value, s.rdpBuyerKey);
-          return orderScreen(c, cloud, s.orderId, res.photo);
-        }, c => askHostname(c, s));
+          methods.wallet ? `Harga: ${money(v.amount)} · tanpa biaya tambahan jika pakai saldo` : `Harga: ${money(v.amount)} + biaya QRIS (jika ada)`,
+          ...(balance != null ? [`Saldo bot: ${money(balance)}`] : []),
+          ...(methods.qris && methods.wallet ? ['Total QRIS ditampilkan pada invoice.'] : []),
+          ...(!methods.qris && !methods.wallet ? ['Metode pembayaran belum tersedia untuk paket ini.'] : []),
+          'VPS diproses otomatis setelah pembayaran terverifikasi.',
+        ], [
+          ...(methods.wallet && balance >= v.amount ? [[cb('Bayar ' + money(v.amount) + ' dari saldo', 'wbuy:' + draft.nonce)]] : []),
+          ...(methods.qris ? [[cb(methods.wallet ? 'Bayar QRIS' : 'Konfirmasi QRIS', 'qbuy:' + draft.nonce)]] : []),
+          ...(methods.wallet && balance < v.amount ? [[{ text: 'Saldo kurang · Isi saldo', callback_data: 'wal_deposit' }]] : []),
+          [cb('Kembali', backAction(draft))],
+        ], { compact: true });
       } else if (s.step === 'record') {
         const [name, type, content, ttl, proxy, priority] = value.split('|').map(t => t.trim());
         if (!name || !type || !content || !/^\d+$/.test(ttl || '') || (proxy && !['ya','tidak'].includes(proxy))) {

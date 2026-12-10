@@ -68,6 +68,19 @@ function handleError(err, context) {
   throw e;
 }
 
+function checkoutLink(value, prefix) {
+  try {
+    const url = new URL(value);
+    const origin = new URL(settings.payment.baseUrl);
+    // Zeetasi also serves the same documented API on the original Vercel host.
+    const aliases = ['https://zeetasi.qzz.io', 'https://shopee-api-tan.vercel.app'];
+    const trusted = url.origin === origin.origin || (aliases.includes(origin.origin) && aliases.includes(url.origin));
+    return url.protocol === 'https:' && trusted && !url.username &&
+      !url.password && !url.hash && !url.search && new RegExp('^/' + prefix + '/[a-z0-9._-]{3,64}$', 'i').test(url.pathname)
+      ? url.href : null;
+  } catch { return null; }
+}
+
 function ensureConfigured(apiKey = settings.payment.apiKey) {
   if (!settings.payment.enabled) {
     throw new Error('Pembayaran QRIS otomatis sedang dinonaktifkan. Hubungi admin.');
@@ -109,7 +122,8 @@ async function createQris({ amount, orderId, strict = false, apiKey }) {
     payableAmount: payable,
     fee: Math.max(0, payable - baseAmount),
     expiresAt: d.expires_at || null,
-    qrisUrl: d.qris_url || null,
+    qrisUrl: strict ? checkoutLink(d.qris_url, 'qr') : d.qris_url || null,
+    ...(strict && { payUrl: checkoutLink(d.pay_url, 'pay') }),
     qrisPayload: d.qris_payload || null,
   };
 }
@@ -203,6 +217,26 @@ async function getQrPhoto({ qrisPayload, qrisUrl }) {
   return qrisUrl || null;
 }
 
+const amountInt = value => Number.isSafeInteger(value) ? value :
+  typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : null;
+
+function verifiedPayment(result, { reference, payable, amount }) {
+  if (result.paid !== true) return false;
+  const raw = result.raw;
+  const invoice = raw?.data;
+  const tx = result.transaction;
+  // Zeetasi uses order_id at the root; the older gateway includes it in transaction.
+  const ids = [raw?.order_id, invoice?.order_id, tx?.order_id].filter(v => v !== undefined);
+  if (!ids.length || ids.some(v => v !== reference) ||
+      (raw?.status && String(raw.status).toUpperCase() !== 'PAID') ||
+      (invoice?.status && String(invoice.status).toUpperCase() !== 'PAID') ||
+      (invoice?.currency != null && invoice.currency !== 'IDR') ||
+      (invoice?.amount !== undefined && amountInt(invoice.amount) !== amount)) return false;
+  // The invoice total describes what was requested; the transaction proves what was paid.
+  return Number.isSafeInteger(payable) && amountInt(tx?.payable_amount ?? tx?.amount) === payable &&
+    (invoice?.payable_amount === undefined || amountInt(invoice.payable_amount) === payable);
+}
+
 function isPaidStatus(status) {
   if (!status) return false;
   return ['paid', 'success', 'succeeded', 'settled', 'completed', 'complete', 'settlement'].includes(String(status).toLowerCase());
@@ -215,5 +249,5 @@ function isFailedStatus(status) {
 
 module.exports = {
   createQris, checkStatus, cancelTransaction, getQrPhoto, health, tokenStatus, probeCloudKey,
-  isPaidStatus, isFailedStatus,
+  isPaidStatus, isFailedStatus, verifiedPayment,
 };

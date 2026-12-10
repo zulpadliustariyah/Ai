@@ -4,7 +4,7 @@ const keyName = 'gateway_key';
 const keyScope = 'cloud-settings:apexid-key';
 const saleKey = { vps: 'vps_sales', rdp: 'rdp_sales' };
 
-function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, defaults, gatewayAvailable }) {
+function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, defaults, gatewayAvailable, walletAvailable = false }) {
   const get = name => store.get('SELECT value FROM cloud_settings WHERE name=?', name)?.value;
   const write = (name, value) => store.run(`INSERT INTO cloud_settings VALUES (?,?)
     ON CONFLICT(name) DO UPDATE SET value=excluded.value`, name, value);
@@ -19,15 +19,15 @@ function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, 
   const ready = () => {
     try { return gatewayAvailable() && Boolean(apiKey()); } catch { return false; }
   };
-  const canSell = product => ready() && wanted('vps') &&
-    (product !== 'rdp' || wanted('rdp'));
+  const canSell = (product, method = 'any') => wanted('vps') && (product !== 'rdp' || wanted('rdp')) &&
+    (method === 'wallet' ? walletAvailable : method === 'qris' ? ready() : walletAvailable || ready());
   const linodeLimit = () => get('linode_limit');
 
   async function setSale(actor, product, enabled) {
     if (!await isAdmin(actor)) throw new Error('Akses khusus Admin atau Owner.');
     if (!(product === 'all' || Object.hasOwn(saleKey, product)) || typeof enabled !== 'boolean') throw new Error('Pilihan penjualan tidak valid.');
     store.tx(() => {
-      if (enabled && (!gatewayAvailable() || !apiKey())) throw new Error('Penjualan: siapkan koneksi QRIS terlebih dahulu.');
+      if (enabled && !walletAvailable && (!gatewayAvailable() || !apiKey())) throw new Error('Penjualan: siapkan koneksi QRIS terlebih dahulu.');
       if (enabled && product === 'rdp' && !wanted('vps')) throw new Error('Penjualan: aktifkan VPS terlebih dahulu.');
       for (const key of product === 'all' ? Object.values(saleKey) : [saleKey[product]]) write(key, String(enabled));
       if (product === 'vps' && !enabled) write(saleKey.rdp, 'false');
@@ -88,7 +88,7 @@ function createConfiguration({ store, vault, audit, isAdmin, isOwner, probeKey, 
   }
 
   return {
-    canSell, wanted, apiKey, setSale, checkGateway, prepareGatewayKey, saveGatewayKey, useDefaultGateway, linodeLimit, setLinodeLimit,
+    canSell, wanted, apiKey, setSale, checkGateway, walletAvailable, prepareGatewayKey, saveGatewayKey, useDefaultGateway, linodeLimit, setLinodeLimit,
     gatewayStatus: () => ({ ready: ready(),
       defaultReady: gatewayAvailable() && Boolean(defaults.apiKey),
       source: storedKey() ? 'telegram' : defaults.apiKey ? 'server' : null }),

@@ -2,6 +2,7 @@
 
 const fs = require('fs/promises');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const logger = require('./logger');
 
 const DB_DIR = process.env.DB_DIR || path.join(__dirname, '..', 'database');
@@ -87,6 +88,33 @@ async function ensureDir() {
   } catch (e) {}
 }
 
+// Every writer of users.json shares this queue. The balance and its Cloud
+// operation marker are committed in one replacement, never in separate files.
+let userWrites = Promise.resolve();
+function serializeUsers(fn) {
+  const op = userWrites.then(fn);
+  userWrites = op.catch(() => {});
+  return op;
+}
+
+async function writeUsers(rows) {
+  await ensureDir();
+  const target = path.join(DB_DIR, DB_FILES.users);
+  const temp = target + '.' + randomUUID() + '.tmp';
+  try {
+    const file = await fs.open(temp, 'wx', 0o600);
+    try {
+      await file.writeFile(JSON.stringify(rows, null, 2), 'utf8');
+      await file.sync();
+    } finally { await file.close(); }
+    await fs.rename(temp, target);
+    if (process.platform === 'linux') {
+      const dir = await fs.open(DB_DIR, 'r');
+      try { await dir.sync(); } finally { await dir.close(); }
+    }
+  } finally { await fs.unlink(temp).catch(() => {}); }
+}
+
 async function read(collection) {
   await ensureDir();
   const filePath = path.join(DB_DIR, DB_FILES[collection]);
@@ -94,12 +122,16 @@ async function read(collection) {
     const raw = await fs.readFile(filePath, 'utf8');
     return JSON.parse(raw);
   } catch (err) {
+    // Never reset a corrupt/unreadable balance ledger to an empty file.
+    if (collection === 'users') {
+      if (err.code === 'ENOENT') return [];
+      throw err;
+    }
     if (err.code === 'ENOENT') {
       const defaultData = DEFAULT_DATA[collection] ?? [];
       await write(collection, defaultData);
       return defaultData;
     }
-    // File corrupted - backup and reset
     logger.error(`DB read error [${collection}]: ${err.message}`);
     try {
       const backupPath = filePath + '.bak.' + Date.now();
@@ -112,6 +144,7 @@ async function read(collection) {
 }
 
 async function write(collection, data) {
+  if (collection === 'users') return serializeUsers(() => writeUsers(data));
   await ensureDir();
   const filePath = path.join(DB_DIR, DB_FILES[collection]);
   await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf8');
@@ -120,6 +153,10 @@ async function write(collection, data) {
 // Initialize all DB files
 async function init() {
   await ensureDir();
+  await serializeUsers(async () => {
+    try { await fs.access(path.join(DB_DIR, DB_FILES.users)); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; await writeUsers([]); }
+  });
   for (const [key] of Object.entries(DB_FILES)) {
     await read(key); // triggers auto-create if missing
   }
@@ -133,36 +170,40 @@ async function getUser(telegramId) {
 }
 
 async function createUser(data) {
-  const users = await read('users');
-  const existing = users.find(u => u.telegramId === data.telegramId);
-  if (existing) return existing;
-  const user = {
-    telegramId: data.telegramId,
-    username: data.username || '',
-    firstName: data.firstName || '',
-    lastName: data.lastName || '',
-    role: 'user',
-    joinedAt: new Date().toISOString(),
-    claimCount: 0,
-    referralCode: `REF${data.telegramId}`,
-    referredBy: data.referredBy || null,
-    referralPoints: 0,
-    shareCount: 0,
-    balance: 0,
-    lastActive: new Date().toISOString(),
-  };
-  users.push(user);
-  await write('users', users);
-  return user;
+  return serializeUsers(async () => {
+    const users = await read('users');
+    const existing = users.find(u => u.telegramId === data.telegramId);
+    if (existing) return existing;
+    const user = {
+      telegramId: data.telegramId,
+      username: data.username || '',
+      firstName: data.firstName || '',
+      lastName: data.lastName || '',
+      role: 'user',
+      joinedAt: new Date().toISOString(),
+      claimCount: 0,
+      referralCode: `REF${data.telegramId}`,
+      referredBy: data.referredBy || null,
+      referralPoints: 0,
+      shareCount: 0,
+      balance: 0,
+      lastActive: new Date().toISOString(),
+    };
+    users.push(user);
+    await writeUsers(users);
+    return user;
+  });
 }
 
 async function updateUser(telegramId, updates) {
-  const users = await read('users');
-  const idx = users.findIndex(u => u.telegramId === telegramId);
-  if (idx === -1) return null;
-  users[idx] = { ...users[idx], ...updates, lastActive: new Date().toISOString() };
-  await write('users', users);
-  return users[idx];
+  return serializeUsers(async () => {
+    const users = await read('users');
+    const idx = users.findIndex(u => u.telegramId === telegramId);
+    if (idx === -1) return null;
+    users[idx] = { ...users[idx], ...updates, lastActive: new Date().toISOString() };
+    await writeUsers(users);
+    return users[idx];
+  });
 }
 
 async function getAllUsers() {
@@ -577,39 +618,96 @@ async function getBalance(telegramId) {
   return user?.balance || 0;
 }
 
-async function logWalletTx(data) {
-  const txs = await read('wallet_tx');
-  const entry = { id: `WTX${Date.now()}${Math.floor(Math.random() * 1000)}`, createdAt: new Date().toISOString(), ...data };
-  txs.push(entry);
-  if (txs.length > 20000) txs.splice(0, txs.length - 20000);
-  await write('wallet_tx', txs);
-  return entry;
+let walletHistoryWrites = Promise.resolve();
+function logWalletTx(data) {
+  const op = walletHistoryWrites.then(async () => {
+    const txs = await read('wallet_tx');
+    const entry = { id: `WTX${Date.now()}${Math.floor(Math.random() * 1000)}`, createdAt: new Date().toISOString(), ...data };
+    txs.push(entry);
+    if (txs.length > 20000) txs.splice(0, txs.length - 20000);
+    await write('wallet_tx', txs);
+    return entry;
+  });
+  walletHistoryWrites = op.catch(() => {});
+  return op;
+}
+
+async function changeBalance(telegramId, delta, meta = {}, operationId) {
+  const result = await serializeUsers(async () => {
+    const users = await read('users');
+    const user = users.find(u => u.telegramId === telegramId);
+    if (!user) return { ok: false, msg: 'User tidak ditemukan.' };
+    const ops = user.cloudWalletOps || {};
+    const existing = operationId && ops[operationId];
+    if (existing) {
+      if (existing.amount !== delta) throw new Error('Wallet operation conflict');
+      return existing.declined ? { ok: false, msg: 'Saldo tidak cukup.' } : { ok: true, balance: user.balance };
+    }
+    if (operationId && meta.type === 'deposit') {
+      // A deposit credited by the previous version may have been left pending after a crash.
+      const prior = (await read('wallet_tx')).find(v => v.type === 'deposit' &&
+        v.telegramId === telegramId && v.reference === meta.reference);
+      if (prior) {
+        if (prior.amount !== delta) throw new Error('Deposit amount conflict');
+        return { ok: true, balance: user.balance };
+      }
+    }
+    const before = user.balance || 0;
+    if (!Number.isSafeInteger(before) || !Number.isSafeInteger(delta) || !Number.isSafeInteger(before + delta)) {
+      throw new Error('Invalid wallet amount');
+    }
+    if (delta < 0 && before + delta < 0) {
+      if (operationId) {
+        // Freeze the failed decision: a retry after top-up must not debit an expired checkout.
+        user.cloudWalletOps = { ...ops, [operationId]: { amount: delta, declined: true } };
+        await writeUsers(users);
+      }
+      return { ok: false, msg: 'Saldo tidak cukup.' };
+    }
+    const after = before + delta;
+    const entry = { ...meta, telegramId, type: meta.type || (delta >= 0 ? 'credit' : 'debit'),
+      amount: delta, balanceBefore: before, balanceAfter: after };
+    user.balance = after;
+    user.lastActive = new Date().toISOString();
+    if (operationId) {
+      user.cloudWalletOps = { ...ops, [operationId]: { ...entry, id: operationId, createdAt: user.lastActive } };
+    }
+    await writeUsers(users);
+    return { ok: true, balance: after, entry };
+  });
+  if (result.entry && !operationId) await logWalletTx(result.entry);
+  return { ok: result.ok, ...(result.ok ? { balance: result.balance } : { msg: result.msg }) };
 }
 
 async function addBalance(telegramId, amount, meta = {}) {
-  const user = await getUser(telegramId);
-  if (!user) return null;
-  const before = user.balance || 0;
-  const after = before + Math.abs(amount);
-  await updateUser(telegramId, { balance: after });
-  await logWalletTx({ telegramId, type: meta.type || 'credit', amount: Math.abs(amount), balanceBefore: before, balanceAfter: after, ...meta });
-  return after;
+  const result = await changeBalance(telegramId, Math.abs(amount), meta);
+  return result.ok ? result.balance : null;
 }
 
 async function deductBalance(telegramId, amount, meta = {}) {
-  const user = await getUser(telegramId);
-  if (!user) return { ok: false, msg: 'User tidak ditemukan.' };
-  const before = user.balance || 0;
-  if (before < amount) return { ok: false, msg: 'Saldo tidak cukup.' };
-  const after = before - amount;
-  await updateUser(telegramId, { balance: after });
-  await logWalletTx({ telegramId, type: meta.type || 'debit', amount: -Math.abs(amount), balanceBefore: before, balanceAfter: after, ...meta });
-  return { ok: true, balance: after };
+  return changeBalance(telegramId, -Math.abs(amount), meta);
+}
+
+function creditDepositOnce(telegramId, reference, amount) {
+  if (!/^[a-z0-9._-]{3,64}$/i.test(reference) || !Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error('Invalid deposit reference or amount');
+  }
+  return changeBalance(telegramId, amount, { reference, type: 'deposit', note: 'Top up via QRIS' }, 'deposit:' + reference);
+}
+
+function cloudWalletPayment(telegramId, orderId, amount, refund = false) {
+  if (!/^[a-z0-9-]{1,64}$/i.test(orderId) || !Number.isSafeInteger(amount) || amount <= 0) {
+    throw new Error('Invalid Cloud wallet operation');
+  }
+  const type = refund ? 'cloud_refund' : 'cloud_purchase';
+  return changeBalance(telegramId, refund ? amount : -amount, { reference: orderId, type,
+    note: refund ? 'Pengembalian pesanan Cloud' : 'Pembayaran VPS/RDP' }, `${type}:${orderId}`);
 }
 
 async function getWalletHistory(telegramId, limit = 20) {
-  const txs = await read('wallet_tx');
-  return txs.filter(t => t.telegramId === telegramId).slice(-limit).reverse();
+  const [txs, user] = await Promise.all([read('wallet_tx'), getUser(telegramId)]);
+  return [...txs.filter(t => t.telegramId === telegramId), ...Object.values(user?.cloudWalletOps || {}).filter(v => !v.declined)]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
 }
 
 // ── Deposits (top-up saldo via QRIS) ───────────────────────────────────────
@@ -846,7 +944,7 @@ module.exports = {
   getStats, getDatabaseSize, isUsernameUsed,
   getAdminIds, touchServerActivity,
   // Wallet
-  getBalance, addBalance, deductBalance, getWalletHistory, logWalletTx,
+  getBalance, addBalance, deductBalance, getWalletHistory, logWalletTx, cloudWalletPayment, creditDepositOnce,
   // Deposits
   createDeposit, getDeposit, updateDeposit, getPendingDeposits, getUserDeposits,
   // Withdrawals

@@ -12,6 +12,9 @@ const { openStorage, vault } = require('../services/cloud/storage');
 const { adapterFor } = require('../services/cloud/providers');
 const { createAccounts } = require('../services/cloud/accounts');
 const { createCommerce, quote } = require('../services/cloud/commerce');
+const { fulfillOrders } = require('../services/cloud');
+const legacyWallet = require('../services/database');
+const depositService = require('../services/payments');
 const { createConfiguration } = require('../services/cloud/configuration');
 const { createDNS, recordInput, propagation } = require('../services/cloud/dns');
 const { createUI } = require('../commands/cloud');
@@ -89,7 +92,14 @@ async function fixture(t) {
       data = { success: true, data: state.invoice };
     } else if (p === '/check-payment') {
       assert.equal(req.headers['x-api-key'], state.expectApiKey || 'fixture-gateway-key');
-      data = { success: true, paid: state.status === 'paid', status: state.status,
+      if (state.zeetasi) {
+        const actual = state.invoice.payable_amount + (state.verified ? 0 : 1);
+        data = { success: true, paid: state.paidFlag ?? state.status === 'paid', status: state.status.toUpperCase(),
+          order_id: state.referenceOverride || input.order_id,
+          transaction: { transaction_id:'TX-TEST', amount: actual, paid_at: new Date().toISOString() },
+          ...(state.includeInvoice && { data: { ...state.invoice, currency:'IDR', status: state.status.toUpperCase() } }),
+        };
+      } else data = { success: true, paid: state.status === 'paid', status: state.status,
         transaction: { order_id: input.order_id, payable_amount: state.invoice.payable_amount + (state.verified ? 0 : 1) } };
     }
     if (!data) res.statusCode = 404;
@@ -1430,4 +1440,126 @@ sqliteTest('Pterodactyl, cPanel and Hermes job runners verify the target and sel
   assert.deepEqual(commands.slice(4), ['panel-read-only','panel-install']);
   assert.match(notifications.at(-1)[1], /Admin: apxowner\nSandi: /);
   assert(!JSON.stringify(apps.history(7,id)).includes(notifications.at(-1)[1].split('Sandi: ').at(-1)));
+});
+
+sqliteTest('Zeetasi top-level order_id recovers a reviewed payment and automatically creates VPS/RDP exactly once', async t => {
+  const f = await fixture(t);
+  const id = await f.add(0, 'civo');
+  f.state.images = [{ id:'noble',state:'available',name:'Ubuntu 24.04',distribution:'ubuntu',version:'24.04' }];
+  const desktop = createRdp({store:f.store,vault:vault(f.key),now:f.now});
+  const commerce = createCommerce({store:f.store,accounts:f.accounts,gateway:f.gateway,vault:vault(f.key),now:f.now,
+    rdp:desktop,salesEnabled:true,rdpSalesEnabled:true});
+  commerce.setRule(5,id,'TEST1','g3.small',{...rule,rdpImage:'noble',rdpSurcharge:20000});
+  const key = utils.generateKeyPairSync('ed25519').public;
+  for (const product of ['vps','rdp']) {
+    const [offer] = (await commerce.catalog('MEDIUM',30,false,product)).items;
+    const orderId = randomUUID();
+    f.state.zeetasi=true;
+    f.state.includeInvoice=product==='rdp';
+    f.state.status='paid';
+    f.state.paidFlag=false;
+    await commerce.invoice(7,orderId,offer,'buyer-cloud',key);
+    await commerce.sync(orderId,7);
+    await fulfillOrders({commerce});
+    assert.equal(commerce.order(orderId).state, 'pending', 'Explicit paid flag is required');
+    f.state.paidFlag=true;
+    f.state.referenceOverride='wrong-investment-ref';
+    assert.equal((await commerce.sync(orderId,7)).order.state, 'payment_review');
+    delete f.state.referenceOverride;
+    f.state.verified=false;
+    assert.equal((await commerce.sync(orderId,7)).order.state, 'payment_review');
+    f.advance(600001);
+    assert(commerce.reviewsDue().some(r=>r.id===orderId));
+    f.state.verified=true;
+    const confirmations = await Promise.all([commerce.sync(orderId,7), commerce.sync(orderId,7)]);
+    assert.equal(confirmations.filter(r=>r.changed).length,1);
+    await Promise.all([fulfillOrders({commerce}), fulfillOrders({commerce})]);
+    assert.equal(commerce.order(orderId).state,'active');
+    assert.equal(f.state.creates.filter(x=>String(x.tags).includes(orderId)).length,1);
+    assert.equal(f.store.get("SELECT COUNT(*) AS n FROM order_notices WHERE order_id=? AND kind='receipt'",orderId).n,1);
+    if (product === 'rdp') assert.match(f.state.creates.at(-1).script,/xrdp/);
+  }
+});
+
+sqliteTest('shared wallet resumes a persisted debit after interruption, provisions without QRIS, and can refund known stock failure', async t => {
+  const f = await fixture(t);
+  const customer = 925601;
+  await legacyWallet.createUser({telegramId:customer});
+  await legacyWallet.addBalance(customer,500000);
+  const cloudId = await f.add(0,'civo');
+  let interrupt = true;
+  const wire = {
+    charge: async (...args) => {
+      const result = await legacyWallet.cloudWalletPayment(...args);
+      if (interrupt) { interrupt=false; throw new Error('Interrupted after durable debit'); }
+      return result;
+    },
+    refund: (uid,id,amount) => legacyWallet.cloudWalletPayment(uid,id,amount,true),
+  };
+  const options = {store:f.store,accounts:f.accounts,vault:vault(f.key),gateway:f.gateway,now:f.now,wallet:wire,
+    canSell:(_, method) => method !== 'qris'};
+  const commerce = createCommerce(options);
+  commerce.setRule(5,cloudId,'TEST1','g3.small',rule);
+  const [offer] = (await commerce.catalog('SUBSLOW',30)).items;
+  assert.deepEqual(commerce.checkoutMethods('vps',offer.amount),{wallet:true,qris:false});
+  const id=randomUUID();
+  await assert.rejects(commerce.payWallet(customer,id,offer,'wallet-cloud'),/Interrupted/);
+  assert.equal(commerce.order(id).state,'wallet_pending');
+  assert.equal(await legacyWallet.getBalance(customer),500000-offer.amount);
+  const reopened=createCommerce(options);
+  await fulfillOrders({commerce:reopened});
+  assert.equal(reopened.order(id).state,'active');
+  assert.equal(await legacyWallet.getBalance(customer),500000-offer.amount);
+  assert.equal(f.state.creates.length,1);
+  assert.equal(f.state.invoices,undefined);
+  assert.equal(JSON.parse(f.store.get('SELECT payload FROM order_notices WHERE order_id=?',id).payload).method,'Saldo Bot');
+
+  const next=randomUUID();
+  await Promise.all([reopened.payWallet(customer,next,offer,'wallet-next'),reopened.payWallet(customer,next,offer,'wallet-next')]);
+  f.state.quotaBroken=true;
+  await fulfillOrders({commerce:reopened});
+  assert.equal(reopened.order(next).state,'stock_review');
+  await assert.rejects(reopened.refundWallet(7,next),/Pesanan tidak ditemukan/);
+  await Promise.allSettled([reopened.refundWallet(customer,next),reopened.refundWallet(customer,next)]);
+  assert.equal(reopened.order(next).state,'refunded');
+  assert.equal(f.state.creates.length,1);
+  assert.equal(await legacyWallet.getBalance(customer),500000-offer.amount);
+  const history=await legacyWallet.getWalletHistory(customer);
+  assert.equal(history.filter(h=>h.reference===next&&h.type==='cloud_refund').length,1);
+  assert.equal(history.filter(h=>h.reference===id&&h.type==='cloud_purchase').length,1);
+});
+
+sqliteTest('wallet debit decline is stable after top-up and concurrent legacy spends cannot overdraw', async () => {
+  const customer=925602;
+  await legacyWallet.createUser({telegramId:customer});
+  const old=randomUUID();
+  assert.equal((await legacyWallet.cloudWalletPayment(customer,old,6000)).ok,false);
+  await legacyWallet.addBalance(customer,10000);
+  assert.equal((await legacyWallet.cloudWalletPayment(customer,old,6000)).ok,false);
+  const results=await Promise.all([
+    legacyWallet.cloudWalletPayment(customer,randomUUID(),6000),
+    legacyWallet.deductBalance(customer,6000,{type:'purchase'}),
+  ]);
+  assert.equal(results.filter(x=>x.ok).length,1);
+  assert.equal(await legacyWallet.getBalance(customer),4000);
+});
+
+sqliteTest('Zeetasi deposit verifies invoice binding and credits the shared wallet once across repeated status checks', async t => {
+  const f=await fixture(t);
+  const customer=925603;
+  await legacyWallet.createUser({telegramId:customer});
+  f.state.zeetasi=true;
+  const { deposit }=await depositService.createDepositInvoice({telegramId:customer,amount:25000});
+  f.state.status='paid';
+  f.state.verified=false;
+  assert.match((await depositService.checkAndSync(deposit.id)).error,/belum cocok/);
+  assert.equal(await legacyWallet.getBalance(customer),0);
+  f.state.verified=true;
+  let notices=0;
+  const tg={sendMessage:async()=>{notices++;}};
+  await Promise.all([depositService.checkAndSync(deposit.id,tg),depositService.checkAndSync(deposit.id,tg)]);
+  await legacyWallet.creditDepositOnce(customer,deposit.reference,deposit.amount);
+  assert.equal(await legacyWallet.getBalance(customer),25000);
+  assert.equal(notices,1);
+  assert.equal((await legacyWallet.getDeposit(deposit.id)).status,'paid');
 });

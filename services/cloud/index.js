@@ -33,7 +33,7 @@ function system({ initialize = false } = {}) {
   const accounts = createAccounts({ store, vault: keys, adapter: adapterFor });
   const configuration = createConfiguration({
     store, vault: keys, audit: accounts.audit, isAdmin: legacy.isAdmin, isOwner: legacy.isOwner,
-    probeKey: apexid.probeCloudKey,
+    probeKey: apexid.probeCloudKey, walletAvailable: true,
     gatewayAvailable: () => settings.payment.enabled && settings.payment.baseUrl.startsWith('https://'),
     defaults: { vps: process.env.CLOUD_QRIS_SALES === 'true', rdp: process.env.CLOUD_RDP_SALES === 'true',
       apiKey: settings.payment.apiKey },
@@ -45,6 +45,10 @@ function system({ initialize = false } = {}) {
   };
   const commerce = createCommerce({
     store, vault: keys, accounts, gateway, rdp, isStaff: legacy.isAdmin, canSell: configuration.canSell,
+    wallet: {
+      charge: legacy.cloudWalletPayment,
+      refund: (customer, id, amount) => legacy.cloudWalletPayment(customer, id, amount, true),
+    },
     limits: { min: settings.payment.qrisMin, max: settings.payment.qrisMax },
   });
   current = { accounts, commerce, configuration, rdp, dns: createDNS(accounts), experience: createExperience({ store, commerce }),
@@ -67,6 +71,19 @@ let polling = false;
 let carePolling = false;
 let rdpPolling = false;
 let warrantyPolling = false;
+let fulfillmentPolling = false;
+async function fulfillOrders(cloud) {
+  if (fulfillmentPolling) return;
+  fulfillmentPolling = true;
+  try {
+    for (const { id, customer } of cloud.commerce.walletPending()) {
+      try { await cloud.commerce.finishWallet(customer, id); } catch { /* Retry the same wallet reference on the next poll. */ }
+    }
+    for (const { id, customer } of cloud.commerce.paidQueue()) {
+      try { await cloud.commerce.provision(customer, id, { automatic: true }); } catch { /* Durable order state remains the source of truth. */ }
+    }
+  } finally { fulfillmentPolling = false; }
+}
 async function poll(telegram) {
   const cloud = system();
   if (!cloud) return;
@@ -83,11 +100,13 @@ async function poll(telegram) {
     warrantyPolling = true;
     void cloud.commerce.pollWarranty().catch(() => {}).finally(() => { warrantyPolling = false; });
   }
-  if (polling) return;
+  // This queue resumes previously paid orders even if gateway checks are slow or disabled.
+  const fulfillment = fulfillOrders(cloud).catch(() => {});
+  if (polling) return fulfillment;
   polling = true;
   try {
     await cloud.experience.drain(telegram);
-    for (const { id } of cloud.commerce.pending()) {
+    for (const { id } of [...cloud.commerce.pending(), ...cloud.commerce.reviewsDue()]) {
       try {
         const res = await cloud.commerce.sync(id);
         if (res.changed && res.order.state === 'paid') {
@@ -96,6 +115,8 @@ async function poll(telegram) {
       } catch { /* gateway or Telegram unavailable; status can be checked from My Services */ }
     }
   } finally { polling = false; }
+  await fulfillment;
+  await fulfillOrders(cloud);
 }
 
-module.exports = { system, poll };
+module.exports = { system, poll, fulfillOrders };

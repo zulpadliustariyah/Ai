@@ -60,7 +60,15 @@ Jika Cloud Store sudah memakai kunci terpisah, Owner dapat memilih **Gunakan QRI
 5. Gunakan **Pengaturan lanjutan (JSON)** untuk harga berbasis USD/kurs, margin, SSH key, promo, atau image dan biaya tambahan RDP. Untuk server dengan data akun produksi, cek isolasi jaringan dan akses firewall sebelum membuka katalog publik.
 
 - Uji pembayaran melalui gateway sebelum membuka penjualan publik. Bot mencocokkan referensi invoice, status terautentikasi, dan nominal bayar. Respons yang tidak cocok masuk `payment_review` dan tidak memicu provisioning.
-- Pelanggan melihat konfigurasi dan harga, membayar QRIS, lalu menekan konfirmasi provisioning. Penjualan memakai akun, region, image, ukuran dan network yang sama seperti penawaran akhir. Bot membaca ulang kapasitas sebelum memanggil Civo.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7a02e51950311f737fc0f816e59ac236c34b7587cf18de28a262f17e83a45822 -->
+
+- Pelanggan melihat konfigurasi dan harga, lalu memilih **Bayar dari saldo** atau **Bayar QRIS**. Saldo bot menggunakan dompet yang sama dengan deposit; nominal pembelian saldo tidak mendapat kode unik atau biaya QRIS. Admin tidak perlu menyetujui pesanan yang sudah terverifikasi. Bot memeriksa ulang stok lalu membuat VPS/RDP dengan konfigurasi yang dipilih.
+- QRIS mengikuti [Zeetasi Pay](https://zeetasi.qzz.io/docs): bot membuat invoice dengan `POST /create-qris` dan memeriksa lewat `POST /check-payment`. Bot mencocokkan `order_id`, nominal yang dibayar, dan `paid: true` melalui koneksi terautentikasi. URL QR dan halaman bayar dipakai hanya dari host Zeetasi yang dipercaya. Pengaturan host yang sedang dipakai tetap berlaku; untuk menunjuk langsung ke domain Zeetasi, gunakan `APEXID_BASE_URL=https://zeetasi.qzz.io`.
+- Pesanan yang sudah terverifikasi sebelum pembaruan ikut diproses dari antrean yang sama. Jika status sebelumnya perlu diperiksa, gunakan **Periksa ulang QRIS** pada pesanan lama. Jangan buat pembayaran baru untuk invoice yang sama.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Bila stok berubah sebelum pembuatan, pelanggan dapat menyetujui konfigurasi lain dengan harga yang sama. Refund yang diproses melalui penyedia pembayaran dapat dicatat di Telegram dengan referensi unik. Pencatatan ini tidak memindahkan dana.
 - Jika create tidak pasti, jangan kirim create kedua. Setelah dua menit, admin bisa menjalankan **Rekonsiliasi Civo**; sistem mencari pasangan hostname dan tag unik pada akun/region yang sama. Jika tidak ada kecocokan tunggal, lock tetap aktif. Cocokkan status di Civo sebelum penanganan manual.
 - Masa layanan ditampilkan dari tanggal pembayaran. Penghentian, perpanjangan penagihan dan penutupan otomatis pada akhir durasi masih perlu kebijakan operasional. Replacement mencatat ID lama dan baru serta mempertahankan VPS lama.
@@ -85,7 +93,13 @@ VPS aktif, VPS sekadar berhenti, status transisi, dan status Civo yang tidak dap
 
 ### Akses pembeli dan navigasi
 
-Setelah pembayaran terverifikasi, pelanggan memilih **Konfirmasi provisioning**. Untuk VPS biasa yang tidak dikonfigurasi memakai SSH key, Civo membuat password awal acak. Bot menunggu instance yang sama berstatus aktif dan memiliki IP publik, lalu mengirim IP, OS, username SSH, dan password melalui satu pesan pribadi yang dilindungi dari penerusan. Jika notifikasi **VPS siap** dimatikan, gunakan **Layanan Saya → Kelola VPS → Lihat akses VPS**.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6bc761d7a9e88cdb000eeed13d5a46c2970d4e79aa0e8ffb1de99640e85c7daa -->
+
+Setelah pembayaran terverifikasi, bot memulai pembuatan otomatis dan mengirim struk. Pelanggan dapat membuka **Layanan Saya** untuk melihat status. Untuk VPS biasa yang tidak dikonfigurasi memakai SSH key, Civo membuat password awal acak. Bot menunggu instance yang sama berstatus aktif dan memiliki IP publik, lalu mengirim IP, OS, username SSH, dan password melalui satu pesan pribadi yang dilindungi dari penerusan. Jika notifikasi **VPS siap** dimatikan, gunakan **Layanan Saya → Kelola VPS → Lihat akses VPS**.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Password awal disimpan terenkripsi hingga pengiriman berhasil. Jika hasil pengiriman dari Telegram tidak pasti, periksa chat dahulu dan gunakan **Kirim ulang akses** secara manual. Bot tidak mengulangi pengiriman yang belum bisa dipastikan secara otomatis. Paket lama yang memakai SSH key tetap menggunakan kunci yang dikonfigurasi.
 

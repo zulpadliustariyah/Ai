@@ -33,7 +33,7 @@ async function showWalletMenu(ctx) {
     `Saldo kamu saat ini:`,
     `*${esc(formatRupiah(balance))}*`,
     ``,
-    `Saldo bisa dipakai untuk beli node premium, akun premium, atau produk katalog\\.`,
+    `Saldo bisa dipakai untuk beli VPS, RDP, node premium, akun premium, atau produk katalog\\.`,
   ].join('\n');
   await ctx.editMessageText(text, { parse_mode: 'MarkdownV2', reply_markup: kb.walletMenu(balance).reply_markup });
 }

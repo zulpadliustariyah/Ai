@@ -7,10 +7,10 @@ const { productName } = require('./rdp');
 const DAY = 86_400_000;
 const groups = {
   all: '',
-  awaiting: "AND state IN ('pending','invoice_creating')",
+  awaiting: "AND state IN ('pending','invoice_creating','wallet_pending','wallet_refunding')",
   paid: "AND paid_at IS NOT NULL AND state IN ('paid','active','provisioning')",
   attention: "AND state IN ('invoice_unknown','stock_review','payment_review','uncertain','delete_review')",
-  finished: "AND state IN ('deleted','expired','refunded')",
+  finished: "AND state IN ('deleted','expired','refunded','wallet_declined')",
 };
 
 function matchOffers(items, query = '', sort = 'price') {
@@ -37,7 +37,7 @@ function purchaseReceipt(row, payment) {
   return receiptData({
     id: row.id, product: `${productName(c)} · ${c.tier}`,
     detail: `${c.provider.toUpperCase()} / ${c.region} / ${c.days} hari`,
-    method: 'QRIS', amount: row.amount, total: payment.payable, paidAt: row.paid_at,
+    method: c.paymentMethod === 'wallet' ? 'Saldo Bot' : 'QRIS', amount: row.amount, total: payment.payable, paidAt: row.paid_at,
   });
 }
 

@@ -4,6 +4,7 @@ const { locksApp } = require('./storage');
 
 const { randomUUID } = require('node:crypto');
 const { isIP } = require('node:net');
+const { verifiedPayment } = require('../apexid');
 const { purchaseReceipt } = require('./experience');
 const { watchInstance } = require('./care');
 const { buyerKey, supportsDesktop, supportsOffer } = require('./rdp');
@@ -41,7 +42,7 @@ function quote(rule, tier, days) {
   return result;
 }
 
-function createCommerce({ store, accounts, gateway, vault, now = Date.now, limits = { min: 1, max: 1_000_000 },
+function createCommerce({ store, accounts, gateway, vault, wallet, now = Date.now, limits = { min: 1, max: 1_000_000 },
   salesEnabled = false, rdpSalesEnabled = false, rdp, isStaff = async () => false,
   canSell = product => salesEnabled && (product !== 'rdp' || rdpSalesEnabled) }) {
   const parse = row => row && { ...row, config: JSON.parse(row.config) };
@@ -223,7 +224,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
           let amount;
           try { amount = finalAmount(rule, tier, days, product, size); }
           catch { detail.invalidAmount++; continue; }
-          if (!Number.isSafeInteger(amount) || amount < limits.min || amount > limits.max) {
+          if (!Number.isSafeInteger(amount) || amount <= 0 || (!wallet && (amount < limits.min || amount > limits.max))) {
             detail.invalidAmount++;
             continue;
           }
@@ -270,19 +271,34 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
       (!price || finalAmount(rule, config.tier, config.days, config.product, size) === config.amount);
   }
 
-  async function invoice(customer, id, selection, hostname, rdpPublicKey) {
-    if (!canSell('vps')) throw new Error('Penjualan VPS belum aktif.');
-    if (selection.product === 'rdp' && (!canSell('rdp') || !rdp)) throw new Error('Penjualan RDP belum aktif.');
+  function checkoutMethods(product, amount) {
+    return {
+      qris: canSell(product, 'qris') && Number.isSafeInteger(amount) && amount >= limits.min && amount <= limits.max,
+      wallet: Boolean(wallet && canSell(product, 'wallet')),
+    };
+  }
+
+  async function checkoutConfig(selection, hostname, id, rdpPublicKey, method) {
+    const product = selection.product || 'vps';
+    if (!canSell(product, method)) throw new Error('Penjualan dengan metode ini belum aktif.');
+    if (product === 'rdp' && !rdp) throw new Error('Penjualan RDP belum aktif.');
     if ((selection.product && selection.product !== 'rdp') || Object.hasOwn(selection, 'staffProvision')) throw new Error('Pesanan: produk tidak valid.');
     if (!hostnameValid(hostname)) throw new Error('Hostname: 1–32 karakter, huruf kecil, angka atau tanda hubung.');
-    if (order(id)) return { order: myOrder(customer, id), payment: payment(id) };
+    if (!checkoutMethods(product, selection.amount)[method]) throw new Error('Pembayaran: metode atau nominal belum tersedia.');
     if (!await validate(selection, true)) throw new Error('Stok atau harga berubah. Buka katalog lagi.');
-    const config = { ...selection, shortName: hostname, hostname: `${hostname}-${id.slice(0, 8)}`, tag: `apx-${id}`,
+    return { ...selection, shortName: hostname, hostname: `${hostname}-${id.slice(0, 8)}`, tag: `apx-${id}`, paymentMethod: method,
       ...(selection.product === 'rdp' && { rdpBuyerKey: buyerKey(rdpPublicKey) }) };
+  }
+
+  const existingCheckout = (customer, id) => ({ order: myOrder(customer, id), payment: payment(id) });
+
+  async function invoice(customer, id, selection, hostname, rdpPublicKey) {
+    if (order(id)) return existingCheckout(customer, id);
+    const config = await checkoutConfig(selection, hostname, id, rdpPublicKey, 'qris');
     const reference = `APX-VPS-${id}`;
     const inserted = store.tx(() => {
       if (order(id)) return false;
-      if (!canSell(selection.product || 'vps')) throw new Error('Penjualan produk ini baru saja dinonaktifkan.');
+      if (!canSell(selection.product || 'vps', 'qris')) throw new Error('Penjualan produk ini baru saja dinonaktifkan.');
       store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)',
         id, customer, config.accountId, JSON.stringify(config), config.amount, 'invoice_creating', now(), null, now());
       store.run('INSERT INTO payments(order_id,reference) VALUES (?,?)', id, reference);
@@ -295,9 +311,11 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
       if (remote.orderId !== reference || remote.amount !== config.amount || !Number.isSafeInteger(remote.payableAmount) ||
           remote.payableAmount < config.amount || !Number.isFinite(Date.parse(remote.expiresAt))) throw new Error('Invoice mismatch');
       const qr = typeof remote.qrisPayload === 'string' && remote.qrisPayload.length <= 4096 ? remote.qrisPayload : null;
+      const fallback = remote.qrisUrl || remote.payUrl ? { qrisUrl: remote.qrisUrl, payUrl: remote.payUrl } : null;
+      const checkout = qr || fallback ? JSON.stringify({ qrisPayload: qr, ...fallback }) : null;
       store.tx(() => {
         store.run('UPDATE payments SET payable=?,expires_at=?,qr_envelope=? WHERE order_id=?',
-          remote.payableAmount, remote.expiresAt, qr ? vault.seal(qr, `cloud-qr:${id}`) : null, id);
+          remote.payableAmount, remote.expiresAt, checkout ? vault.seal(checkout, `cloud-qr:${id}`) : null, id);
         change(id, 'invoice_creating', 'pending');
       });
     } catch {
@@ -310,39 +328,98 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     return { order: myOrder(customer, id), payment: payment(id), photo };
   }
 
-  async function qrPhoto(customer, id) {
+  function qrDetails(customer, id) {
     const row = myOrder(customer, id);
     const p = payment(id);
     if (row.state !== 'pending' || !p?.qr_envelope || Date.parse(p.expires_at) <= now()) return null;
-    return gateway.getQrPhoto({ qrisPayload: vault.open(p.qr_envelope, `cloud-qr:${id}`) });
+    const payload = vault.open(p.qr_envelope, `cloud-qr:${id}`);
+    return payload.startsWith('{') ? JSON.parse(payload) : { qrisPayload: payload };
   }
 
+  async function qrPhoto(customer, id) {
+    const details = qrDetails(customer, id);
+    return details && gateway.getQrPhoto(details);
+  }
+
+  function markPaid(row, p, expected) {
+    return store.tx(() => {
+      const t = now();
+      if (!store.run("UPDATE orders SET state='paid',paid_at=?,updated_at=? WHERE id=? AND state=?", t, t, row.id, expected)) return false;
+      const receipt = purchaseReceipt({ ...row, paid_at: t }, p);
+      if (receipt) store.run(`INSERT INTO order_notices(order_id,kind,payload,created_at,next_at)
+        VALUES (?,'receipt',?,?,?)`, row.id, JSON.stringify(receipt), t, t);
+      return true;
+    });
+  }
+
+  async function finishWallet(customer, id) {
+    const row = myOrder(customer, id);
+    if (!wallet || row.config.paymentMethod !== 'wallet') return row;
+    if (row.state === 'wallet_pending') {
+      const p = payment(id);
+      if (p?.payable !== row.amount) throw new Error('Pembayaran: nominal saldo tidak cocok.');
+      const result = await wallet.charge(customer, id, row.amount);
+      if (result.ok) markPaid(row, p, 'wallet_pending');
+      else change(id, 'wallet_pending', 'wallet_declined');
+    } else if (row.state === 'wallet_refunding') {
+      const result = await wallet.refund(customer, id, row.amount);
+      if (result.ok) store.tx(() => {
+        if (change(id, 'wallet_refunding', 'refunded')) {
+          store.run('INSERT INTO refunds VALUES (?,?,?)', id, 'WALLET-REFUND-' + id, now());
+          accounts.audit(customer, 'payment.wallet_refunded', id);
+        }
+      });
+    }
+    return order(id);
+  }
+
+  async function payWallet(customer, id, selection, hostname, rdpPublicKey) {
+    const current = order(id);
+    if (current) return finishWallet(customer, id);
+    const config = await checkoutConfig(selection, hostname, id, rdpPublicKey, 'wallet');
+    store.tx(() => {
+      if (order(id)) return;
+      if (!canSell(selection.product || 'vps', 'wallet')) throw new Error('Penjualan produk ini baru saja dinonaktifkan.');
+      store.run('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)',
+        id, customer, config.accountId, JSON.stringify(config), config.amount, 'wallet_pending', now(), null, now());
+      store.run('INSERT INTO payments(order_id,reference,payable) VALUES (?,?,?)', id, 'WALLET-' + id, config.amount);
+    });
+    return finishWallet(customer, id);
+  }
+
+  async function refundWallet(customer, id) {
+    const row = myOrder(customer, id);
+    if (!wallet || row.config.paymentMethod !== 'wallet' || row.paid_at == null ||
+        !['stock_review','wallet_refunding','refunded'].includes(row.state)) throw new Error('Pesanan tidak memenuhi syarat pengembalian saldo.');
+    if (row.state === 'stock_review' && !change(id, 'stock_review', 'wallet_refunding')) {
+      throw new Error('Pesanan berubah. Silakan periksa status.');
+    }
+    return finishWallet(customer, id);
+  }
+
+  const checking = new Map();
   async function sync(id, customer) {
     const row = customer == null ? order(id) : myOrder(customer, id);
-    if (!row || row.state !== 'pending') return { order: row, changed: false };
+    if (!row || !['pending', 'payment_review'].includes(row.state)) return { order: row, changed: false };
+    if (checking.has(id)) return { ...await checking.get(id), changed: false };
+    const work = verifyStatus(row);
+    checking.set(id, work);
+    try { return await work; } finally { checking.delete(id); }
+  }
+
+  async function verifyStatus(row) {
+    const { id } = row;
     const p = payment(id);
+    if (!p?.reference) return { order: row, changed: false };
+    if (row.state === 'payment_review') store.run("UPDATE orders SET updated_at=? WHERE id=? AND state='payment_review'", now(), id);
     const result = await gateway.checkStatus({ orderId: p.reference, strict: true });
     if (result.paid === true) {
-      const values = result.transaction;
-      // Only accept the authenticated status response when it binds this exact invoice and amount.
-      const rawAmount = values?.payable_amount ?? values?.amount;
-      const paidAmount = typeof rawAmount === 'string' && /^\d+$/.test(rawAmount) ? Number(rawAmount) : rawAmount;
-      if (values?.order_id !== p.reference || paidAmount !== p.payable) {
-        const changed = change(id, 'pending', 'payment_review') === 1;
-        if (changed) accounts.audit(row.customer, 'payment.verify', id, 'mismatch');
-        return { order: order(id), changed };
-      }
-      const changed = store.tx(() => {
-        const t = now();
-        if (!store.run("UPDATE orders SET state='paid',paid_at=?,updated_at=? WHERE id=? AND state='pending'", t, t, id)) return false;
-        const receipt = purchaseReceipt({ ...row, paid_at: t }, p);
-        if (receipt) store.run(`INSERT INTO order_notices(order_id,kind,payload,created_at,next_at)
-          VALUES (?,'receipt',?,?,?)`, id, JSON.stringify(receipt), t, t);
-        return true;
-      });
+      if (verifiedPayment(result, {reference: p.reference, payable: p.payable, amount: row.amount})) return { changed: markPaid(row, p, row.state), order: order(id) };
+      const changed = change(id, 'pending', 'payment_review') === 1;
+      if (changed) accounts.audit(row.customer, 'payment.verify', id, 'mismatch');
       return { order: order(id), changed };
     }
-    if (['expired', 'cancelled', 'canceled', 'failed', 'void'].includes(result.status)) {
+    if (row.state === 'pending' && ['expired', 'cancelled', 'canceled', 'failed', 'void'].includes(result.status)) {
       const changed = change(id, 'pending', 'expired') === 1;
       return { order: order(id), changed };
     }
@@ -354,7 +431,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     if (!/^[\w./-]{4,100}$/.test(reference)) throw new Error('Pesanan: nomor referensi refund tidak valid.');
     return store.tx(() => {
       const row = order(id);
-      if (!row?.paid_at || !['paid', 'stock_review'].includes(row.state) || !change(id, row.state, 'refunded')) {
+      if (!row?.paid_at || row.config.paymentMethod === 'wallet' || !['paid', 'stock_review'].includes(row.state) || !change(id, row.state, 'refunded')) {
         throw new Error('Pesanan tidak memenuhi syarat pencatatan refund.');
       }
       store.run('INSERT INTO refunds VALUES (?,?,?)', id, reference, now());
@@ -384,7 +461,8 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
       const row = myOrder(customer, id);
       if (row.state !== 'stock_review' || row.updated_at !== initial.updated_at) throw new Error('Pesanan berubah. Buka kembali.');
       const next = { ...selection, shortName: row.config.shortName, hostname: row.config.hostname, tag: row.config.tag,
-        ...(row.config.product === 'rdp' && { rdpBuyerKey: row.config.rdpBuyerKey }) };
+        ...(row.config.product === 'rdp' && { rdpBuyerKey: row.config.rdpBuyerKey }),
+        ...(row.config.paymentMethod && { paymentMethod: row.config.paymentMethod }) };
       store.run("UPDATE orders SET config=?,account_id=?,state='paid',updated_at=? WHERE id=?",
         JSON.stringify(next), next.accountId, now(), id);
       accounts.audit(customer, 'order.alternative_accepted', id);
@@ -426,11 +504,11 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
     });
   }
 
-  async function provision(customer, id) {
+  async function provision(customer, id, { automatic = false } = {}) {
     const row = myOrder(customer, id);
     const internal = isStaffOrder(row);
     if (internal) await requireStaff(customer);
-    if ((!internal && row.paid_at == null) ||
+    if ((automatic && (internal || row.state !== 'paid')) || (!internal && row.paid_at == null) ||
         !(internal ? ['staff_approved','stock_review'] : ['paid','stock_review']).includes(row.state)) return row;
     if (!capacityLock(id, row.account_id, row.state)) return order(id);
     let api, launch = row.config;
@@ -801,7 +879,7 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
   }
 
   return { catalog, inspectCatalog, staffCatalog, createStaffOrder, setRule, priceDraft, rdpPriceDraft, savePriceDraft,
-    invoice, qrPhoto, payment, order, myOrder, sync, recordRefund, alternatives, chooseAlternative,
+    invoice, checkoutMethods, payWallet, finishWallet, refundWallet, qrPhoto, qrDetails, payment, order, myOrder, sync, recordRefund, alternatives, chooseAlternative,
     provision, reconcile, warranty, claim, checkWarranty, pollWarranty, review, replace,
     reconcileReplacement, instanceAction, delivery, sendAccess,
     clearDelivery: (customer, id) => {
@@ -809,6 +887,10 @@ function createCommerce({ store, accounts, gateway, vault, now = Date.now, limit
       store.run('UPDATE cloud_instances SET delivery=NULL WHERE order_id=?', id);
     },
     orders: customer => store.all('SELECT * FROM orders WHERE customer=? ORDER BY created_at DESC LIMIT 50', customer).map(parse),
+    reviewsDue: () => store.all(`SELECT id FROM orders WHERE state='payment_review' AND paid_at IS NULL
+      AND updated_at<=? ORDER BY updated_at LIMIT 5`, now() - 10 * 60_000),
+    walletPending: () => store.all("SELECT id,customer FROM orders WHERE state IN ('wallet_pending','wallet_refunding') ORDER BY updated_at LIMIT 12"),
+    paidQueue: () => store.all("SELECT id,customer FROM orders WHERE state='paid' AND paid_at IS NOT NULL ORDER BY updated_at LIMIT 25"),
     pending: () => store.all("SELECT id FROM orders WHERE state='pending' ORDER BY updated_at LIMIT 50"),
     staffOrders: () => store.all('SELECT * FROM orders ORDER BY created_at DESC LIMIT 50').map(parse),
     claims: () => store.all(`SELECT c.*, w.verdict, w.provider_status, w.checked_at, w.next_at, w.automatic
