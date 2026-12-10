@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="APXID developer workspace, cloud operations, and API reference.">
+  <title>APXID — Developer Cloud</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Langsung ke konten</a>
+  <div class="shell">
+    <aside id="sidebar" class="sidebar" aria-label="Navigasi utama">
+      <a class="brand" href="/" aria-label="APXID home"><span class="brand-mark" aria-hidden="true">A</span><span>APXID<small>ENTERPRISE CLOUD</small></span></a>
+      <div id="nav" class="nav"></div>
+      <div class="rail-footer"><span class="pulse"></span><span>APXID PLATFORM<small>REST API / v1</small></span></div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <button id="menu" class="icon-button menu-button" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Buka menu">☰</button>
+        <div id="crumb" class="crumb">Workspace <span>/</span> Overview</div>
+        <form id="searchForm" class="global-search"><label class="visually-hidden" for="globalSearch">Cari API</label><span aria-hidden="true">⌕</span><input id="globalSearch" placeholder="Cari endpoint, scope, atau kategori"><kbd>/</kbd></form>
+        <button id="notices" class="icon-button" type="button" aria-label="Notifikasi">◎</button>
+        <button id="account" class="account" type="button">Masuk lewat Telegram</button>
+      </header>
+      <main id="main" tabindex="-1" class="main" aria-live="polite"></main>
+      <footer class="footer"><span>APXID ENTERPRISE CLOUD</span><span>Developer Infrastructure <b>•</b> API v1</span></footer>
+    </div>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialogTitle">
+    <div class="dialog-header"><h2 id="dialogTitle"></h2><button id="closeDialog" class="icon-button" aria-label="Tutup">×</button></div>
+    <div id="dialogBody"></div>
+  </dialog>
+  <div id="toast" role="status" class="toast" hidden></div>
+</body>
+</html>

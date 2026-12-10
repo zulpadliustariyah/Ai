@@ -9,9 +9,11 @@ const settings = require('../settings');
 const { esc, formatDate } = require('../utils/format');
 
 function startScheduler(bot) {
+  const tasks = [];
+  const schedule = (...args) => tasks.push(cron.schedule(...args));
   // Auto backup
   if (settings.autoBackup) {
-    cron.schedule(settings.autoBackupInterval, async () => {
+    schedule(settings.autoBackupInterval, async () => {
       try {
         const result = await backup.createBackup();
         logger.info(`Auto backup completed: ${result.filename}`);
@@ -32,7 +34,7 @@ function startScheduler(bot) {
   }
 
   // Cleanup expired cooldowns every hour
-  cron.schedule('0 * * * *', async () => {
+  schedule('0 * * * *', async () => {
     try {
       const cooldowns = await db.read('cooldown');
       const now = Date.now();
@@ -50,7 +52,7 @@ function startScheduler(bot) {
   });
 
   // Cleanup expired sessions every 30 min
-  cron.schedule('*/30 * * * *', async () => {
+  schedule('*/30 * * * *', async () => {
     try {
       const sessions = await db.read('sessions');
       const cutoff = Date.now() - 30 * 60 * 1000;
@@ -68,7 +70,7 @@ function startScheduler(bot) {
   });
 
   // Cleanup expired temp blacklists daily
-  cron.schedule('0 0 * * *', async () => {
+  schedule('0 0 * * *', async () => {
     try {
       const blacklist = await db.read('blacklist');
       const now = new Date();
@@ -86,7 +88,7 @@ function startScheduler(bot) {
   // Sebelumnya premium cuma dicek pas dipakai (isPremium lazy-check). Cron ini
   // aktif jalan tiap jam, hapus premium yang sudah lewat expiredAt, dan kasih
   // tau usernya kalau statusnya sudah turun jadi user biasa.
-  cron.schedule(settings.premiumExpiryCheckCron, async () => {
+  schedule(settings.premiumExpiryCheckCron, async () => {
     try {
       const premiums = await db.read('premium');
       const now = new Date();
@@ -113,7 +115,7 @@ function startScheduler(bot) {
   logger.info(`Premium expiry check scheduled: ${settings.premiumExpiryCheckCron}`);
 
   // ── Reminder H-1 sebelum premium habis ────────────────────────────────────────
-  cron.schedule(settings.premiumReminderCron, async () => {
+  schedule(settings.premiumReminderCron, async () => {
     try {
       const premiums = await db.read('premium');
       const now = Date.now();
@@ -147,7 +149,7 @@ function startScheduler(bot) {
   // selama X hari, panel gratis (non-premium) di-suspend otomatis biar resource
   // node gak numpuk sama akun zombie. Default mati (freePanelMaxIdleDays = 0).
   if (settings.freePanelMaxIdleDays > 0) {
-    cron.schedule(settings.freePanelIdleCheckCron, async () => {
+    schedule(settings.freePanelIdleCheckCron, async () => {
       try {
         const servers = await db.getAllServers();
         const cutoff = Date.now() - settings.freePanelMaxIdleDays * 24 * 60 * 60 * 1000;
@@ -188,7 +190,7 @@ function startScheduler(bot) {
   // Polling status tiap X menit, DM ke owner kalau server-nya kedeteksi offline
   // beberapa kali berturut-turut (anti false-positive), dan DM lagi pas recovery.
   if (settings.serverMonitorEnabled) {
-    cron.schedule(settings.serverMonitorCron, async () => {
+    schedule(settings.serverMonitorCron, async () => {
       try {
         const servers = await db.getAllServers();
         for (const s of servers) {
@@ -242,13 +244,17 @@ function startScheduler(bot) {
   // tanpa perlu format cron 6-field.
   const payments = require('../services/payments');
   const pollMs = Math.max(5, settings.payment.statusPollIntervalSec) * 1000;
-  setInterval(() => {
+  const paymentTimer = setInterval(() => {
     payments.pollPendingPayments(bot.telegram).catch(err => logger.error(`QRIS poller error: ${err.message}`));
     require('../services/cloud').poll(bot.telegram).catch(() => logger.error('Enterprise Cloud QRIS poller unavailable'));
   }, pollMs);
   logger.info(`QRIS payment poller scheduled every ${settings.payment.statusPollIntervalSec}s`);
 
   logger.info('Scheduler started');
+  return () => {
+    clearInterval(paymentTimer);
+    for (const task of tasks) task.stop();
+  };
 }
 
 module.exports = { startScheduler };

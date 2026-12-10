@@ -6,7 +6,11 @@
   "scripts": {
     "start": "node index.js",
     "dev": "node index.js",
-    "test": "node --test test/uc-pure.test.js test/uc-ssh.test.js test/uc-wings.test.js test/uc-panel.test.js test/uc-handlers.test.js test/linode.test.js test/menu.test.js test/cloud.test.js test/desktop.test.js"
+    "bot": "node index.js",
+    "web": "node web/server.js",
+    "worker": "node web/worker.js",
+    "stack": "node deploy/stack.js",
+    "test": "node --test test/uc-pure.test.js test/uc-ssh.test.js test/uc-wings.test.js test/uc-panel.test.js test/uc-handlers.test.js test/linode.test.js test/menu.test.js test/cloud.test.js test/desktop.test.js test/developer.test.js"
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",

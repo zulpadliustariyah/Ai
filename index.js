@@ -69,6 +69,7 @@ bot.command('start', ctx => startCmd.handleStart(ctx));
 bot.command('help', ctx => startCmd.handleStart(ctx));
 bot.command('menu', ctx => startCmd.handleStart(ctx));
 bot.command('createvps', linodeCmd.handle);
+bot.command('devportal', require('./services/developer/telegram').createPortalCommand());
 
 // UpCloud Pterodactyl Installer: /installpanel /installwings /diagnostics /check* /serverstatus /history /cancel /ucmenu
 ucCmd.registerCommands(bot);
@@ -116,6 +117,7 @@ bot.catch((err, ctx) => {
 });
 
 // ── Start polling ─────────────────────────────────────────────────────────────
+let stopScheduler, stopDeveloper, stopping = false;
 async function start() {
   try {
     await bot.telegram.getMe().then(me => {
@@ -123,12 +125,14 @@ async function start() {
     });
 
     // Start cron jobs
-    startScheduler(bot);
+    if (stopping) return;
+    stopScheduler = startScheduler(bot);
+    stopDeveloper = require('./services/developer/telegram').startDeveloperBot();
     await ucCmd.init();
 
     // Start bot
+    if (stopping) return;
     await bot.launch();
-    logger.info('Bot is running...');
   } catch (err) {
     logger.error(`Failed to start bot: ${err.message}`);
     process.exit(1);
@@ -138,11 +142,15 @@ async function start() {
 start();
 
 // ── Graceful shutdown ─────────────────────────────────────────────────────────
-process.once('SIGINT', () => {
-  logger.info('Received SIGINT, shutting down...');
-  bot.stop('SIGINT');
-});
-process.once('SIGTERM', () => {
-  logger.info('Received SIGTERM, shutting down...');
-  bot.stop('SIGTERM');
-});
+function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  logger.info(`Received ${signal}, shutting down...`);
+  stopScheduler?.();
+  stopDeveloper?.();
+  try { bot.stop(signal); } catch { /* request may arrive before polling starts */ }
+  // In-flight provider work has persistent order state. Bound shutdown time for supervisors.
+  setTimeout(() => process.exit(0), 8000).unref();
+}
+process.once('SIGINT',()=>shutdown('SIGINT'));
+process.once('SIGTERM',()=>shutdown('SIGTERM'));

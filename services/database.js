@@ -97,18 +97,18 @@ function serializeUsers(fn) {
   return op;
 }
 
-async function writeUsers(rows) {
+async function writeAtomic(collection, rows) {
   await ensureDir();
-  const target = path.join(DB_DIR, DB_FILES.users);
+  const target = path.join(DB_DIR, DB_FILES[collection]);
   const temp = target + '.' + randomUUID() + '.tmp';
   try {
     const file = await fs.open(temp, 'wx', 0o600);
     try {
       await file.writeFile(JSON.stringify(rows, null, 2), 'utf8');
-      await file.sync();
+      if (collection === 'users') await file.sync();
     } finally { await file.close(); }
     await fs.rename(temp, target);
-    if (process.platform === 'linux') {
+    if (collection === 'users' && process.platform === 'linux') {
       const dir = await fs.open(DB_DIR, 'r');
       try { await dir.sync(); } finally { await dir.close(); }
     }
@@ -144,10 +144,8 @@ async function read(collection) {
 }
 
 async function write(collection, data) {
-  if (collection === 'users') return serializeUsers(() => writeUsers(data));
-  await ensureDir();
-  const filePath = path.join(DB_DIR, DB_FILES[collection]);
-  await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf8');
+  if (collection === 'users') return serializeUsers(() => writeAtomic('users', data));
+  await writeAtomic(collection, data);
 }
 
 // Initialize all DB files
@@ -155,7 +153,7 @@ async function init() {
   await ensureDir();
   await serializeUsers(async () => {
     try { await fs.access(path.join(DB_DIR, DB_FILES.users)); }
-    catch (err) { if (err.code !== 'ENOENT') throw err; await writeUsers([]); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; await writeAtomic('users', []); }
   });
   for (const [key] of Object.entries(DB_FILES)) {
     await read(key); // triggers auto-create if missing
@@ -190,7 +188,7 @@ async function createUser(data) {
       lastActive: new Date().toISOString(),
     };
     users.push(user);
-    await writeUsers(users);
+    await writeAtomic('users', users);
     return user;
   });
 }
@@ -201,7 +199,7 @@ async function updateUser(telegramId, updates) {
     const idx = users.findIndex(u => u.telegramId === telegramId);
     if (idx === -1) return null;
     users[idx] = { ...users[idx], ...updates, lastActive: new Date().toISOString() };
-    await writeUsers(users);
+    await writeAtomic('users', users);
     return users[idx];
   });
 }
@@ -239,12 +237,20 @@ async function isPremium(telegramId) {
   return true;
 }
 
-async function isBlacklisted(telegramId) {
+async function isBlacklisted(telegramId, { cleanup = true } = {}) {
+  const stateFile = path.join(DB_DIR, 'developer.sqlite');
+  let portalEnabled;
+  try { await fs.access(stateFile); portalEnabled = true; }
+  catch (err) { if (err.code !== 'ENOENT') throw err; }
+  if (portalEnabled) {
+    const row = require('./developer/store').developer().get('SELECT * FROM dev_controls WHERE owner=?', telegramId);
+    if (row) return { reason: 'Akun ditangguhkan oleh Owner.', addedBy: row.actor, addedAt: new Date(row.suspended_at).toISOString() };
+  }
   const blacklist = await read('blacklist');
   const b = blacklist.find(b => b.telegramId === telegramId);
   if (!b) return false;
   if (b.expiredAt && new Date(b.expiredAt) < new Date()) {
-    await removeFromBlacklist(telegramId);
+    if (cleanup) await removeFromBlacklist(telegramId);
     return false;
   }
   return { reason: b.reason, addedBy: b.addedBy, addedAt: b.addedAt };
@@ -660,7 +666,7 @@ async function changeBalance(telegramId, delta, meta = {}, operationId) {
       if (operationId) {
         // Freeze the failed decision: a retry after top-up must not debit an expired checkout.
         user.cloudWalletOps = { ...ops, [operationId]: { amount: delta, declined: true } };
-        await writeUsers(users);
+        await writeAtomic('users', users);
       }
       return { ok: false, msg: 'Saldo tidak cukup.' };
     }
@@ -672,7 +678,7 @@ async function changeBalance(telegramId, delta, meta = {}, operationId) {
     if (operationId) {
       user.cloudWalletOps = { ...ops, [operationId]: { ...entry, id: operationId, createdAt: user.lastActive } };
     }
-    await writeUsers(users);
+    await writeAtomic('users', users);
     return { ok: true, balance: after, entry };
   });
   if (result.entry && !operationId) await logWalletTx(result.entry);

@@ -34,6 +34,16 @@ function createCare({ store, vault, accounts, commerce, isAdmin, now = Date.now 
     const rows = store.all('SELECT kind,enabled FROM cloud_preferences WHERE customer=?', customer);
     return { ticket: true, ready: true, expiry: true, ...Object.fromEntries(rows.map(r => [r.kind, Boolean(r.enabled)])) };
   };
+  function setPreferences(customer, patch) {
+    return store.tx(() => {
+      for (const [kind,enabled] of Object.entries(patch)) {
+        if (!Object.hasOwn(preferenceNames,kind) || typeof enabled !== 'boolean') throw new Error('Pilihan notifikasi tidak valid.');
+        store.run(`INSERT INTO cloud_preferences VALUES (?,?,?)
+          ON CONFLICT(customer,kind) DO UPDATE SET enabled=excluded.enabled`,customer,kind,Number(enabled));
+      }
+      return preferences(customer);
+    });
+  }
   function togglePreference(customer, kind) {
     if (!Object.hasOwn(preferenceNames, kind)) throw new Error('Pilihan notifikasi tidak valid.');
     store.run(`INSERT INTO cloud_preferences VALUES (?,?,0)
@@ -92,6 +102,7 @@ function createCare({ store, vault, accounts, commerce, isAdmin, now = Date.now 
       if (store.get('SELECT id FROM support_messages WHERE ticket_id=? AND sender=? AND created_at>? LIMIT 1',
         id, actor, now() - 15_000)) throw new Error('Balasan: tunggu 15 detik sebelum mengirim lagi.');
       logMessage(t, actor, staff, message);
+      accounts.audit(actor, 'support.message', id);
       return ticket(id);
     });
   }
@@ -261,7 +272,7 @@ function createCare({ store, vault, accounts, commerce, isAdmin, now = Date.now 
     for (const item of due) await deliver(telegram, item);
   }
   return { createTicket, tickets, getTicket: ownOrStaff, reply, assign, state, rate, messages, feedback,
-    addAnnouncement, announcements, withdraw, preferences, togglePreference, aliases, setAlias, downloadService, poll };
+    addAnnouncement, announcements, withdraw, preferences, togglePreference, setPreferences, aliases, setAlias, downloadService, poll };
 }
 
 module.exports = { createCare, watchInstance, categories, preferenceNames };

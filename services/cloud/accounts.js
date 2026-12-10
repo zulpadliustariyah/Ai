@@ -107,6 +107,21 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
     });
   }
 
+  function setAccount(owner, id, patch, actor) {
+    return store.tx(() => {
+      const old = get(owner,id);
+      if (!old) throw new Error('Akun tidak ditemukan.');
+      const { name = old.name, enabled = Boolean(old.enabled) } = patch;
+      if (!/^[\p{L}\p{N} _.-]{1,48}$/u.test(name) || typeof enabled !== 'boolean') {
+        throw new Error('Nama atau status akun tidak valid.');
+      }
+      store.run('UPDATE cloud_accounts SET name=?,enabled=? WHERE owner=? AND id=?',name,Number(enabled),owner,id);
+      cache.delete(id);
+      audit(actor,'account.settings',id);
+      return get(owner,id);
+    });
+  }
+
   async function inventory(id, region, fresh = false) {
     const row = get(0, id);
     if (!row?.enabled) return [{ state: 'TEMPORARILY DISABLED', region }];
@@ -152,7 +167,7 @@ function createAccounts({ store, vault, adapter, now = Date.now }) {
     return entry.promise;
   }
 
-  return { audit, all, get, access, credential, health, change, inventory, validateDraft, save };
+  return { audit, all, get, access, credential, health, change, setAccount, inventory, validateDraft, save };
 }
 
 module.exports = { createAccounts };

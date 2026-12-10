@@ -8,3 +8,6 @@ database/*.sqlite.key*
 database/.receipt-delivery/
 
 database/.windows-key*
+database/developer.sqlite*
+database/developer.key*
+database/*.json.*.tmp

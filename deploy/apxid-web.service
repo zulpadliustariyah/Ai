@@ -1,0 +1,17 @@
+[Unit]
+Description=APXID Web and REST API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=apxid
+WorkingDirectory=/srv/apxid
+EnvironmentFile=/etc/apxid.env
+ExecStart=/usr/bin/node /srv/apxid/web/server.js
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

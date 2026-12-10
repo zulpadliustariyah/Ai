@@ -1,0 +1,14 @@
+http:
+  routers:
+    apxid:
+      rule: Host(`apxid.example.com`)
+      entryPoints: [websecure]
+      tls:
+        certResolver: letsencrypt
+      service: apxid
+  services:
+    apxid:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: http://127.0.0.1:3000

@@ -1,0 +1,34 @@
+services:
+  bot:
+    build: .
+    image: apxid-enterprise:local
+    command: [node, index.js]
+    env_file: [.env]
+    environment:
+      DB_DIR: /app/data
+    volumes:
+      - shared:/app/data
+    restart: unless-stopped
+    init: true
+  web:
+    image: apxid-enterprise:local
+    build: .
+    command: [node, web/server.js]
+    env_file: [.env]
+    environment:
+      DB_DIR: /app/data
+      APX_WEB_HOST: 0.0.0.0
+      APX_WEB_PORT: "3000"
+    volumes:
+      - shared:/app/data
+    ports:
+      - "${APX_BIND_IP:-127.0.0.1}:${APX_PUBLISHED_PORT:-3000}:3000"
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+volumes:
+  shared:

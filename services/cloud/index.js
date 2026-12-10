@@ -54,6 +54,19 @@ function system({ initialize = false } = {}) {
   current = { accounts, commerce, configuration, rdp, dns: createDNS(accounts), experience: createExperience({ store, commerce }),
     apps: createApps({ store, commerce, audit: accounts.audit }),
     care: createCare({ store, vault: keys, accounts, commerce, isAdmin: legacy.isAdmin }),
+    platformSummary: () => ({
+      vps: store.get('SELECT COUNT(*) AS n FROM cloud_instances').n,
+      vpsRecordedActive: store.get("SELECT COUNT(*) AS n FROM orders WHERE state='active'").n,
+      pendingPayments: store.get("SELECT COUNT(*) AS n FROM orders WHERE state IN ('pending','invoice_creating','wallet_pending')").n,
+    }),
+    platformEvents(owner,since) {
+      return store.all(`SELECT a.id,a.action,a.subject,a.outcome,a.at
+        FROM audit_logs a LEFT JOIN support_tickets t ON a.subject=t.id
+        WHERE a.at>=? AND (
+          (a.actor=? AND (a.action='instance.reboot' OR a.action IN ('dns.POST','dns.DELETE')))
+          OR (t.customer=? AND a.action IN ('support.created','support.message','support.closed','support.reopened'))
+        ) ORDER BY a.id DESC LIMIT 100`,since,owner,owner);
+    },
     logs: (prefix = '', subject = null) => subject ?
       store.all('SELECT * FROM audit_logs WHERE action LIKE ? AND subject=? ORDER BY id DESC LIMIT 15', prefix + '%', subject) :
       store.all('SELECT * FROM audit_logs WHERE action LIKE ? ORDER BY id DESC LIMIT 15', prefix + '%'),
